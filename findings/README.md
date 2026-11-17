@@ -207,6 +207,7 @@ failing, unchanged; see §F13, §F15–§F17 and §History 2026-11-11).
 | F18 | `KVCacheStore::SaveRemote` records every remote write in `active_remote_writes_` (`kv_cache_store.cc:2358-2366`, introduced in `22a8bf22`) and calls `TakeRemoteWrite` only on synchronous exits (`!ack_res.ok()`, `all_exist`, `!existing_hashes.empty()`, `:2376-2387`); an accepted offer (`operation_id != 0`) settles asynchronously inside `HostOffloadBackend::BeginWriteRemote` (`host_offload_backend.cc:971-1089`), which releases the pins and updates `save_tracker` without erasing `active_remote_writes_`, so `~KVCacheStore` (`:986-1010`) walks every settled entry and calls `OnWriteRemoteVerdict(..., false)`, double-`Release`-ing the internal pin and stealing a live pin on a shared backend; and in the same `call.result.OnReady` continuation (`:983-986`), `absl::StatusCode::kCancelled` returns early while `lifetime->is_alive`, leaking the internal pin and leaving the hashes pending in `save_tracker_` / `sweep_tracker_` without polling `PollWriteRemote` | CONFIRMED (test) 2026-10-29 on unmodified `42dda542`, re-run 2026-11-09 on unmodified `00e946e3` (`kv_cache_store_remote_write_bughunt_test.cc`: `RemoteWriteSettlementTest` 1 control passing + 3 cases failing); not yet filed; **still open at `d3751fcb`** (`kv_cache_store.cc` and `host_offload_backend.cc` unchanged in `00e946e3..d3751fcb`) | yes for any `KVCacheStore` P2P caller using remote `Save(hashes, dst)` or the evict sweep's remote demotion (`vllm-torchtpu` and `sglang-torchtpu` do not use `KVCacheStore`): `active_remote_writes_` leaks on every accepted remote write (double-`Release` pin theft requires `backend()` outliving `KVCacheStore`), and `kCancelled` leaks the internal pin + wedges `save_tracker_` / `sweep_tracker_` whenever a destination ends the `WriteRemote` stream with `CANCELLED` after its ack |
 | F19 | `KVCacheStoreClient::Fetch` (`kv_cache_store_client.cc:61-125`) sets no deadline on its `grpc::ClientContext` (unlike `WriteRemote` and `PollWriteRemote`), and nothing above it (`HostOffloadBackend::LoadRemoteBlocks`, `KVCacheStore::ReadRemote` / `Load`) bounds the call, so a silent source wedges the load forever, pins `dst_host_block_ids` in `RaidenController`, and causes retries of the same hash to fail `FAILED_PRECONDITION: Block is already loading`; and when `Fetch` fails (`host_offload_backend.cc:1244-1264`), `LoadRemoteBlocks` calls `raiden_controller_->DeallocateBlockIds(dst_host_block_ids)` at once even though the source pushes via planless explicit-destination `H2hWriteDirect` (`op = 6`, `uuid = 0`) and the receiving worker (`BlockTransportServerPushSession::StartStream` → `KVCacheManagerBase::GetBlockChunks`) only bounds-checks `dst_id` with no allocation or generation check, accepting late pushes into freed or reallocated host blocks (the F2 shape on the production `Fetch` path) | CONFIRMED (test) 2026-10-29 on unmodified `42dda542`, re-run 2026-11-09 on unmodified `00e946e3` (`kv_cache_store_fetch_bughunt_test.cc`: `FetchLifetimeTest` 3/3 failing + `FetchPushAfterFreeTest` 1/1 failing); promoted from "Open / not yet checked"; not yet filed; **still open at `d3751fcb`** (`kv_cache_store_client.cc` and `host_offload_backend.cc` unchanged in `00e946e3..d3751fcb`) | yes for any `KVCacheStore` peer load (`Load(hashes, slices, dev_ids)` / `ReadRemote` on `BlockStatus::REMOTE` slices; `vllm-torchtpu` and `sglang-torchtpu` do not use `KVCacheStore`): no-deadline wedge triggers whenever a peer store accepts `Fetch` and never replies; push-after-free triggers if the control-plane `Fetch` RPC fails (channel reset / proxy timeout, or once a client deadline is added without source-push fencing) while the source's `TransferBuffers` worker push is still in flight |
 | F20 | `KVCacheManagerBase::host_block_manager_` (`LogicalBlockManager`, documented `"not thread-safe and requires external synchronization"`, `logical_block_manager.h:33-34`) is mutated with no lock by `KVCacheManagerBase::AllocateBlocks` (`kv_cache_manager_base.h:871-874`: `host_block_manager_->Allocate(num_blocks, /*lock=*/true)`), reached concurrently from per-connection `RawBufferTransport` worker threads on inbound auto-allocating pushes (`op = 1`, `block_transport_session.cc:386-389`), local `BlockTransport::H2hRead` pulls, and `D2hAutoAllocate` / `Unlock` / dynamic `StagingBlockAllocator`, handing out duplicate host block IDs to concurrent owners | CONFIRMED (test) 2026-10-29 on unmodified `42dda542`, re-run 2026-11-09 on unmodified `00e946e3` (`host_block_manager_race_bughunt_test.cc`: `HostBlockManagerRaceTest` 1 control passing + 1 case failing, handing out 1,990 duplicate host block IDs across 42,000 allocations); not yet filed; **still open at `d3751fcb`** (`AllocateBlocks` in `kv_cache_manager_base.h` unchanged) | only via the torch/jax `H2hWrite` (auto-allocating, no `dst_block_ids`) / `H2hRead` / `D2hAutoAllocate` bindings or dynamic `StagingBlockAllocator` (no caller in `tpu-inference`, `vllm-torchtpu`, `sglang-torchtpu`, or `KVCacheStore` — prefill-to-decode uses static `StagingBlockAllocator` slots by default, pool reshard uses `PoolStagingStorage`, and `KVCacheStore` allocates via `RaidenController`'s mutex-guarded `LogicalBlockManager` and pushes explicit `op = 6`) |
+| F21 | `ReshardSendSession::StartPoolPush` fans a pool's pushes out per distinct `transport::PeerEndpoint` (`EntryPeer(entry)` = `{dst_peer, dst_peregrine_peer}`, `8246824e`), while `CountPoolReshardSendSlots` sizes `remaining_pool_peer_pushes_` by distinct `dst_peer` only and `ReshardSendSession::ValidatePlan` does not require one `dst_peregrine_peer` per `dst_peer`. A schedule whose group repeats a `dst_peer` with two Peregrine endpoints issues more pushes than counted slots: the count reaches `0` on an earlier completion, `finalizing_` latches OK, and `RecordPushCompletion` drops the status of the push still in flight (`if (done_ \|\| finalizing_) return;`), so a failed push can be reported as `done_sending` | PLAUSIBLE (read) 2026-11-17 at `521871ae`; no test written; not filed | not from `BuildPoolReshardPlan` (one Peregrine endpoint per destination unit, duplicate destination peers rejected); only a hand-built or relayed `StartTransferRequest` with inconsistent `dst_peregrine_peer`s |
 | C1 | *(caller: tpu-inference)* `tpu_raiden_connector.get_finished` drops tpu-sync's `failed_recving` list on both nodes and never drives vLLM's load-failure channel; vLLM frees transfer-held KV blocks only on a connector report. D half: failed receives leak D's blocks — since the connector's first commit `a342edc3` (2026-06-08). P half: since tpu-sync `4246613` (2026-08-24; see "tpu-sync side" under C1) an expired send is also in that list, so every never-pulled prefill leaks P's blocks; the connector's own `SendMeta.expiration_time` is set and never read | CONFIRMED (test) 2026-10-20 (`tpu_inference_connector_c1_test.py`, CPU: real vLLM `6185d73` scheduler + real tpu-inference `7ed46a6` connector, tpu-sync `0ac16d1`'s report as its own test shows it; 9/9 incl. 2 controls; 17/17 on 2026-10-22 with the `Caller.lean` connector variants); modelled in Lean 2026-10-22 (`Caller.lean`: `trace_dropFailed_*`, leaks absorbing, `contract_safe` / `mw_contract_safe` for `connectorTwoChannel`); connector unchanged at `main` `c2b062b` and still at `main` `ee8b4ac7` (2026-10-22; the unmerged upstream branch `fix/pd-disagg-kv-pull-hang`, `e7661c73`, applies the same two-channel fix shape to the sibling JAX-P2P `tpu_connector.py` only); not run on hardware; **filed 2026-10-22** (bug 8 in `filed_bugs.md`; the tpu-sync side not raised yet); **fix open as [PR #3918](https://github.com/vllm-project/tpu-inference/pull/3918)** (`f366ef52`, 2026-10-27, "[Disagg] Forward tpu-sync failed transfers in tpu_raiden_connector"; unmerged, not on `main` `7840339b` as of 2026-10-28, where the connector is still unchanged): a new `get_transfer_results()` forwards `failed_recving` as `finished_sending` on P and as `finished_recving` + `failed_recving` on D — an instance of `connectorTwoChannel` over `AggChannel.latchedReq` (`MultiWorker.lean`), with the D-side failure on vLLM's request-level `KVConnectorTransferResults.failed_recving` channel rather than `get_block_ids_with_load_errors` (requiring `ENABLE_MULTI_NUMA=0`, see F11, and a `get_transfer_results()`-capable vLLM ≥ `e7bb7e2f`); tpu-sync at `00e946e3` still files failed and expired sends in `failed_recving_` (`RetireSettledSessionLocked`: `(failed ? failed_recving_ : done_sending_).insert(req_id)`); PR #3918's merge status was not re-read at the `00e946e3` re-check (offline) | yes: any D-side pull failure (both nodes), any D full local prefix hit or D absence (P, after `TPU_P2P_WAIT_PULL_TIMEOUT` = 180 s), any client abort of a pull that later fails (D) |
 
 ---
@@ -2892,6 +2893,58 @@ failing, unchanged; see §F13, §F15–§F17 and §History 2026-11-11).
 
 ---
 
+## F21. `ReshardSendSession` counts push slots per `dst_peer` but issues pushes per `(dst_peer, dst_peregrine_peer)`
+
+- **Status:** **PLAUSIBLE (read)** 2026-11-17 at `521871ae`. No reproducer; not
+  filed. Found while auditing the `d3751fcb → 521871ae` re-pin against
+  `Reshard/Send.lean` A1.
+- **Where (`521871ae`):** upstream `8246824e` (Peregrine backend for
+  `BlockTransport`, 11/N) changed the sender's per-peer key from the
+  `dst_peer` string to `transport::PeerEndpoint`:
+  `EntryPeer(entry)` (`tpu_sync/kv_cache/reshard_send_session.cc:232-235`)
+  returns `{entry.dst_peer(), entry.dst_peregrine_peer()}`, and
+  `StartPoolPush` groups a pool's schedule entries by it
+  (`:628-629`, `transfers_by_peer`), adds `transfers_by_peer.size()` to
+  `in_flight_` (`:655`) and issues one `AsyncPush` per key. The push budget
+  was not changed: `CreateReshardSendSession` still sets
+  `remaining_pool_peer_pushes_ = CountPoolReshardSendSlots(plan, schedule)`
+  (`:323`), which counts distinct `entry.dst_peer()` per pool group
+  (`tpu_sync/core/pool_reshard_send_slots.cc:33`), and the receiver's
+  `ValidateReceiverCoverage` likewise keys its pairs by `dst_peer`
+  (`tpu_sync/kv_cache/reshard_receive_session.cc:496`).
+- **Root cause:** nothing requires entries of one pool group that share a
+  `dst_peer` to share a `dst_peregrine_peer`. `ReshardSendSession::ValidatePlan`
+  does not look at `dst_peregrine_peer`. If a group has `dst_peer = A` with
+  Peregrine endpoints `X` and `Y`, `CountPoolReshardSendSlots` counts 1 slot
+  and `StartPoolPush` issues 2 pushes.
+- **Effect:** the first OK completion runs
+  `--remaining_pool_peer_pushes_ == 0` (`:713`) and latches `finalizing_` with
+  `status_` OK. The second push still holds its op, so the send does not
+  settle early, but its completion returns at
+  `if (done_ || finalizing_) return;` (`:704`) whatever its status. A failed
+  second push is therefore dropped and the send is published as
+  `done_sending`. On the socket backend both pushes go to the same data peer
+  (`SelectAdapterPeers` uses `peer.data`), each with its own pairs.
+- **Reachability:** not from the in-repo planner. `BuildPoolReshardPlan`
+  takes one Peregrine endpoint per destination unit
+  (`dst_peregrine_endpoints.emplace(unit, pg_ep)`, used at
+  `tpu_sync/kv_cache/reshard/pool_reshard_planner.cc:566` and `:606`) and
+  rejects two destination units with one peer (`:1155`), so every entry with
+  a given `dst_peer` carries the same `dst_peregrine_peer`. It needs a
+  `StartTransferRequest` built or rewritten elsewhere (a hand-built plan, or
+  a relay such as `transfer_program_reshard.cc`, which passes
+  `dst_peregrine_peer` through per step) with inconsistent endpoints.
+- **Lean:** `Reshard/Send.lean` A1 now states the assumption (one
+  `dst_peregrine_peer` per `dst_peer` within a group); `Send.Publication` is
+  proved under it. `Send.initOvercountedSlots` is the mirror-image mutant
+  (more slots than pushes).
+- **Fix shape:** count slots by the same key `StartPoolPush` uses (give
+  `CountPoolReshardSendSlots` the `(dst_peer, dst_peregrine_peer)` pair), or
+  reject in `ValidatePlan` a group whose entries disagree on
+  `dst_peregrine_peer` for one `dst_peer`.
+
+---
+
 ## C1. tpu-inference `tpu_raiden_connector`: failed and never-pulled transfers leak their KV blocks on both nodes
 
 - **Status:** **CONFIRMED (test)** 2026-10-20, on CPU, no TPU:
@@ -4421,3 +4474,37 @@ clone reset. Results, verbatim:
     Filed tally: F1 (fixed), F2+F3, F4 (fixed), F6 (fixed), F7 (fixed), F8, F9
     (**fixed**), F10 (fixed), F11 (fixed), F12, F13, F15, C1 (fix open as PR
     #3918); F14, F16–F20 not yet filed.
+- 2026-11-17: **Re-checked at upstream `521871ae`** (28 commits past
+  `d3751fcb`; merge not yet committed when this was written). **Nothing fixed;
+  one new PLAUSIBLE finding (F21).** By `git diff d3751fcb..521871ae` on the
+  cited files and reading the code at HEAD; **no reproducer was re-run**:
+  - **F21 — new** (`8246824e`): push slots counted per `dst_peer`, pushes
+    issued per `(dst_peer, dst_peregrine_peer)`; see §F21.
+  - **F2/F3, F5, F8, F12, F13, F14, F16–F20 — cited code unchanged.**
+    `raiden_controller.{h,cc}`, `kv_cache_store*.cc`,
+    `host_offload_backend.cc`, `reshard_receive_session.cc` (includes only)
+    and `transfer_receive_session.cc` (the `StagingLayerManager` bodies moved
+    out to `staging_manager.cc`; `Start` gained `consumer_peregrine_port`) are
+    untouched on the cited paths; `DISABLED_SickPeerStarvesStagingSlotsForHealthyPeer`
+    remains disabled and `staging_arena.cc` is unchanged on the admission path;
+    `kv_cache_manager_with_transfer.cc` changed only in `BuildEndpoints`,
+    `HandlePullStream` and `ConfigureDataPortFromKvTransfer` (Peregrine endpoint
+    plumbing); `reshard_coordinator.cc` only passes `dst_peregrine_peer`
+    through; `KVCacheManagerBase::AllocateBlocks` is unchanged.
+  - **F15 — cited code unchanged** in `reshard_receive_session.cc`;
+    `KVCacheManagerBase::GetBlockChunks` now reads the host layer through
+    `GetHostBuffer` with the same slot resolution.
+  - **Reproducers need porting before the next run:** upstream removed
+    `KVCacheManagerBase::GetHostPointer` / `GetHostSize` (`8b210526`,
+    `1840d989`; `GetHostBuffer` returns `absl::StatusOr<absl::Span<uint8_t>>`),
+    which `reshard_recv_staging_slot_rank_deadlock_bughunt_test.cc` (F15),
+    `kv_transfer_uuid_and_reshard_push_bughunt_test.cc` (F16, F17) and
+    `coverage_gap_reshard_sessions.patch` call, so they no longer compile at
+    `521871ae`. `8246824e` also changed `RaidenManagerBase::H2hWriteDirectAsync`
+    to take `const std::vector<transport::PeerEndpoint>&`, breaking the
+    `override` in `numa_kv_cache_manager_bughunt_test.cc:238` (F11, already
+    fixed upstream); single-peer `H2hWrite` / `H2hRead` / `H2hWriteDirect` calls
+    still compile via `PeerEndpoint`'s implicit string constructor.
+  - **Patches (`git apply --check` at `521871ae`):** `build_targets.patch`,
+    `candidate_fixes.patch` and `coverage_gap_read_remote_deadline.patch`
+    apply; the other `coverage_gap_*.patch` files do not, as before.
