@@ -37,6 +37,7 @@
 #include "tpu_sync/core/tpu_utils.h"
 #include "tpu_sync/kv_cache/backends/backend.h"
 #include "tpu_sync/kv_cache/kv_cache_manager_with_transfer.h"
+#include "tpu_sync/transport/peer_endpoint.h"
 
 namespace xla {
 class PjRtBuffer;
@@ -129,10 +130,6 @@ class NumaAwareKVCacheManager {
   int local_control_port() const;
   int64_t node_id() const;
 
-  uint8_t* GetHostPointer(size_t layer_idx, size_t shard_idx);
-  const uint8_t* GetHostPointer(size_t layer_idx, size_t shard_idx) const;
-  size_t GetHostSize(size_t layer_idx, size_t shard_idx);
-
   // Host staging buffer of (|layer_idx|, global |shard_idx|), forwarded to the
   // owning sub-manager's const `GetHostBuffer()` at its local shard. Returns
   // OutOfRange when |shard_idx| is not a global shard of this manager; the
@@ -206,7 +203,7 @@ class NumaAwareKVCacheManager {
                   const std::vector<int64_t>& copy_sizes_major_dim = {});
 
   absl::StatusOr<std::pair<std::vector<int>, raiden::PjRtCopyFuture>> H2hWrite(
-      std::string peer, const std::vector<int>& src_block_ids,
+      transport::PeerEndpoint peer, const std::vector<int>& src_block_ids,
       const std::vector<int>& dst_block_ids = {}, uint64_t uuid = 0,
       int layer_idx = -1);
 
@@ -217,7 +214,7 @@ class NumaAwareKVCacheManager {
       int layer_idx = -1);
 
   absl::StatusOr<std::pair<std::vector<int>, raiden::PjRtCopyFuture>> H2hRead(
-      std::string peer, const std::vector<int>& src_block_ids);
+      transport::PeerEndpoint peer, const std::vector<int>& src_block_ids);
 
   absl::StatusOr<std::pair<std::vector<int>, raiden::PjRtCopyFuture>> H2hRead(
       const std::vector<RaidenTransferEndpoint>& remote_descriptors,
@@ -398,16 +395,6 @@ class KVCacheManager {
   int local_control_port() const { return numa_manager_->local_control_port(); }
   int64_t node_id() const { return numa_manager_->node_id(); }
 
-  uint8_t* GetHostPointer(size_t layer_idx, size_t shard_idx) {
-    return numa_manager_->GetHostPointer(layer_idx, shard_idx);
-  }
-  const uint8_t* GetHostPointer(size_t layer_idx, size_t shard_idx) const {
-    return numa_manager_->GetHostPointer(layer_idx, shard_idx);
-  }
-  size_t GetHostSize(size_t layer_idx, size_t shard_idx) {
-    return numa_manager_->GetHostSize(layer_idx, shard_idx);
-  }
-
   // Host staging buffer of (|layer_idx|, global |shard_idx|); same error
   // contract as `NumaAwareKVCacheManager::GetHostBuffer()` (OutOfRange: bad
   // index; FailedPrecondition: the shard has no host buffer).
@@ -514,7 +501,7 @@ class KVCacheManager {
   }
 
   absl::StatusOr<std::pair<std::vector<int>, raiden::PjRtCopyFuture>> H2hWrite(
-      std::string peer, const std::vector<int>& src_block_ids,
+      transport::PeerEndpoint peer, const std::vector<int>& src_block_ids,
       const std::vector<int>& dst_block_ids = {}, uint64_t uuid = 0,
       int layer_idx = -1) {
     return numa_manager_->H2hWrite(std::move(peer), src_block_ids,
@@ -531,7 +518,7 @@ class KVCacheManager {
   }
 
   absl::StatusOr<std::pair<std::vector<int>, raiden::PjRtCopyFuture>> H2hRead(
-      std::string peer, const std::vector<int>& src_block_ids) {
+      transport::PeerEndpoint peer, const std::vector<int>& src_block_ids) {
     return numa_manager_->H2hRead(std::move(peer), src_block_ids);
   }
 

@@ -789,6 +789,37 @@ class KVCacheManagerTest(parameterized.TestCase):
     # An empty block list still returns 0 ("nothing to send").
     self.assertEqual(producer.notify_for_read("empty", 8, []), 0)
 
+  def test_read_host_memory_clamps_and_maps_out_of_range_layer_to_empty(
+      self,
+  ) -> None:
+    """Verifies read_host_memory clamps num_floats and returns [] on OOR."""
+    tpu_sharding = self.setup_shardings()
+    n_layers = 2
+    shape = (8, 128, 8, 8, 128)
+    caches = [
+        jax.device_put(jnp.zeros(shape, dtype=jnp.float32), tpu_sharding)
+        for _ in range(n_layers)
+    ]
+    jax.block_until_ready(caches)
+    manager = _kv_cache_manager.KVCacheManager(
+        device_arrays=caches,
+        host_blocks_to_allocate=2,
+        unsafe_skip_buffer_lock=self.skip_lock,
+    )
+    num_floats = 16
+
+    # In range: the last layer has a host buffer.
+    self.assertLen(
+        manager.read_host_memory(n_layers - 1, 0, num_floats), num_floats
+    )
+    # Oversized read clamps to the host buffer capacity instead of reading OOB.
+    oversized_num_floats = 10_000_000
+    clamped = manager.read_host_memory(n_layers - 1, 0, oversized_num_floats)
+    self.assertGreater(len(clamped), num_floats)
+    self.assertLess(len(clamped), oversized_num_floats)
+    # Out of range: GetHostBuffer fails and read_host_memory returns [].
+    self.assertEqual(manager.read_host_memory(n_layers, 0, num_floats), [])
+
 
 if __name__ == "__main__":
   absltest.main()

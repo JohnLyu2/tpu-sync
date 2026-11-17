@@ -52,6 +52,7 @@
 #include "tpu_sync/transport/block_transport.h"
 #include "tpu_sync/transport/block_transport_delegate.h"
 #include "tpu_sync/transport/buffer_push_task.h"
+#include "tpu_sync/transport/peer_endpoint.h"
 
 namespace tpu_raiden {
 
@@ -288,6 +289,10 @@ std::vector<std::string> RaidenManagerBase::local_ips() const {
   return local_ips_;
 }
 
+int RaidenManagerBase::peregrine_local_port() const {
+  return server_ ? server_->peregrine_local_port() : 0;
+}
+
 std::optional<int> RaidenManagerBase::shard_numa_node(size_t shard_idx) const {
   if (shard_idx < shards_.size()) {
     const int node = shards_[shard_idx].numa_node;
@@ -344,51 +349,6 @@ std::vector<int64_t> RaidenManagerBase::shards_for_local_ip(
   return shards.empty() ? all_shards : shards;
 }
 
-// Resolves host memory pointer for a specific layer and shard.
-// In multi-host distributed execution, shard_idx may represent the global shard
-// ID across multiple worker nodes. Modulo indexing (`shard_idx %
-// shards.size()`) ensures clean resolution to the local worker's assigned shard
-// buffers.
-// TODO: It might be clearer if the base manager doesn't have to
-// deal with global shard idx.
-uint8_t* RaidenManagerBase::GetHostPointer(size_t layer_idx, size_t shard_idx) {
-  if (layer_idx >= layers_.size() || layers_[layer_idx].shards.empty()) {
-    return nullptr;
-  }
-  size_t local_idx = shard_idx % layers_[layer_idx].shards.size();
-  return const_cast<uint8_t*>(layers_[layer_idx].shards[local_idx].host_ptr);
-}
-
-// Resolves host memory allocation size in bytes for a specific layer and shard
-// using multi-host modulo indexing.
-size_t RaidenManagerBase::GetHostSize(size_t layer_idx, size_t shard_idx) {
-  if (layer_idx >= layers_.size() || layers_[layer_idx].shards.empty()) {
-    return 0;
-  }
-  size_t local_idx = shard_idx % layers_[layer_idx].shards.size();
-  return layers_[layer_idx].shards[local_idx].host_size;
-}
-
-size_t RaidenManagerBase::GetHostSize(size_t layer_idx,
-                                      size_t shard_idx) const {
-  if (layer_idx >= layers_.size() || layers_[layer_idx].shards.empty()) {
-    return 0;
-  }
-  size_t local_idx = shard_idx % layers_[layer_idx].shards.size();
-  return layers_[layer_idx].shards[local_idx].host_size;
-}
-
-// Const overload resolving host memory pointer for a specific layer and shard
-// using multi-host modulo indexing.
-const uint8_t* RaidenManagerBase::GetHostPointer(size_t layer_idx,
-                                                 size_t shard_idx) const {
-  if (layer_idx >= layers_.size() || layers_[layer_idx].shards.empty()) {
-    return nullptr;
-  }
-  size_t local_idx = shard_idx % layers_[layer_idx].shards.size();
-  return layers_[layer_idx].shards[local_idx].host_ptr;
-}
-
 absl::StatusOr<absl::Span<const uint8_t>> RaidenManagerBase::GetHostBuffer(
     size_t layer_idx, size_t shard_idx) const {
   if (layer_idx >= layers_.size()) {
@@ -401,13 +361,13 @@ absl::StatusOr<absl::Span<const uint8_t>> RaidenManagerBase::GetHostBuffer(
                                               " out of range: layer ",
                                               layer_idx, " has no shards"));
   }
-  // Virtual dispatch keeps subclass shard remapping (WeightSynchronizerBase).
-  const uint8_t* host_ptr = GetHostPointer(layer_idx, shard_idx);
-  if (host_ptr == nullptr) {
+  const size_t local_idx = shard_idx % layers_[layer_idx].shards.size();
+  const ShardBufferInfoBase& shard = layers_[layer_idx].shards[local_idx];
+  if (shard.host_ptr == nullptr) {
     return absl::FailedPreconditionError(absl::StrCat(
         "layer ", layer_idx, " shard ", shard_idx, " has no host buffer"));
   }
-  return absl::Span<const uint8_t>(host_ptr, GetHostSize(layer_idx, shard_idx));
+  return absl::Span<const uint8_t>(shard.host_ptr, shard.host_size);
 }
 
 absl::StatusOr<absl::Span<uint8_t>> RaidenManagerBase::GetHostBuffer(
@@ -429,6 +389,8 @@ void RaidenManagerBase::SetExternalHostPointers(
       if (idx < host_ptrs.size() && idx < host_sizes.size()) {
         layers_[l].shards[sh].host_ptr = host_ptrs[idx];
         layers_[l].shards[sh].host_size = host_sizes[idx];
+        layers_[l].shards[sh].host_fd = -1;
+        layers_[l].shards[sh].host_fd_offset = 0;
         idx++;
       }
     }
@@ -436,7 +398,7 @@ void RaidenManagerBase::SetExternalHostPointers(
 }
 
 absl::StatusOr<std::vector<int>> RaidenManagerBase::H2hWriteDirect(
-    const std::vector<std::string>& peers,
+    const std::vector<transport::PeerEndpoint>& peers,
     const std::vector<int>& src_block_ids,
     const std::vector<int>& dst_block_ids, uint64_t uuid, int layer_idx) {
   RAIDEN_TRACE_FN("RaidenBase::H2hWriteDirect", [&]() {
@@ -451,7 +413,7 @@ absl::StatusOr<std::vector<int>> RaidenManagerBase::H2hWriteDirect(
 }
 
 void RaidenManagerBase::H2hWriteDirectAsync(
-    const std::vector<std::string>& peers,
+    const std::vector<transport::PeerEndpoint>& peers,
     const std::vector<int>& src_block_ids,
     const std::vector<int>& dst_block_ids, uint64_t uuid, int layer_idx,
     std::function<void(absl::StatusOr<std::vector<int>>)> on_complete) {
@@ -472,7 +434,7 @@ void RaidenManagerBase::H2hWriteDirectAsync(
 }
 
 absl::StatusOr<std::vector<int>> RaidenManagerBase::H2hReadDirect(
-    const std::vector<std::string>& peers,
+    const std::vector<transport::PeerEndpoint>& peers,
     const std::vector<int>& src_block_ids) {
   RAIDEN_TRACE_FN("RaidenBase::H2hReadDirect", [&]() {
     return absl::StrCat("blocks=", src_block_ids.size(),

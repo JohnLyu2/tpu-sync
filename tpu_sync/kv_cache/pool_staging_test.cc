@@ -48,8 +48,10 @@ namespace tpu_raiden {
 namespace kv_cache {
 namespace {
 
+using ::absl_testing::IsOkAndHolds;
 using ::absl_testing::StatusIs;
 using ::testing::HasSubstr;
+using ::testing::SizeIs;
 
 class StagingTestManager : public KVCacheManagerBase {
  public:
@@ -163,10 +165,11 @@ TEST(PoolStagingTest, BlockArrayHostSpanRejectsShardPastNumShards) {
       /*staging_blocks_per_request=*/0)}));
 
   TF_ASSERT_OK_AND_ASSIGN(
-      const absl::Span<const char> last_shard_span,
+      const absl::Span<const uint8_t> last_shard_span,
       manager.GetBlockArrayHostSpan(/*block_array_idx=*/0, /*shard_idx=*/1));
-  EXPECT_EQ(last_shard_span.data(),
-            reinterpret_cast<const char*>(manager.GetHostPointer(0, 1)));
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> last_shard_buffer,
+                       manager.GetHostBuffer(0, 1));
+  EXPECT_EQ(last_shard_span.data(), last_shard_buffer.data());
   EXPECT_EQ(last_shard_span.size(), static_cast<size_t>(kStride * kNumBlocks));
   EXPECT_THAT(
       manager.GetBlockArrayHostSpan(/*block_array_idx=*/0, /*shard_idx=*/2),
@@ -215,6 +218,35 @@ TEST(PoolStagingTest, BlockArrayHostSpanRejectsStorageExtentPastHostBuffer) {
                                  "fit host layer 0 shard 0 (255 bytes)")));
 }
 
+TEST(PoolStagingTest, BlockArrayHostSpanRejectsBaseOffsetPastHostBuffer) {
+  constexpr int64_t kBaseOffset = 64;
+  constexpr int64_t kStride = 64;
+  constexpr int64_t kNumBlocks = 3;
+  StagingTestManager manager(/*num_layers=*/1, /*num_shards=*/1,
+                             /*slice_byte_size=*/kStride,
+                             /*host_blocks=*/4);
+  ABSL_ASSERT_OK(manager.RegisterPools(
+      {DensePool("fa", /*storage_index=*/0, kBaseOffset, kStride, kNumBlocks,
+                 /*staging_blocks_per_request=*/0)}));
+  TF_ASSERT_OK_AND_ASSIGN(
+      const absl::Span<const uint8_t> valid_span,
+      manager.GetBlockArrayHostSpan(/*block_array_idx=*/0, /*shard_idx=*/0));
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> initial_host,
+                       manager.GetHostBuffer(0, 0));
+  EXPECT_EQ(valid_span.data(), initial_host.data() + kBaseOffset);
+  EXPECT_EQ(valid_span.size(), static_cast<size_t>(kStride * kNumBlocks));
+
+  // Host buffer shorter than base_offset_bytes must fail before pointer math.
+  std::vector<uint8_t> short_host_buffer(32);
+  manager.SetExternalHostPointers({short_host_buffer.data()},
+                                  {short_host_buffer.size()});
+
+  EXPECT_THAT(manager.GetBlockArrayHostSpan(/*block_array_idx=*/0, 0),
+              StatusIs(absl::StatusCode::kFailedPrecondition,
+                       HasSubstr("Storage extent [64, 256) of pool 0 does not "
+                                 "fit host layer 0 shard 0 (32 bytes)")));
+}
+
 TEST(PoolStagingTest, BlockArrayHostSpanRejectsStagingArenaPastHostBuffer) {
   constexpr int64_t kStride = 64;
   constexpr int64_t kNumBlocks = 16;
@@ -258,7 +290,9 @@ TEST(PoolStagingTest, BoundedArenaLeasesAndAddressing) {
                             /*staging_leases=*/2);
   ABSL_ASSERT_OK(status);
   EXPECT_TRUE(manager.PoolStorageStagingBounded(0));
-  const size_t host_size = manager.GetHostSize(/*layer_idx=*/0, 0);
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> host,
+                       manager.GetHostBuffer(/*layer_idx=*/0, 0));
+  const size_t host_size = host.size();
   EXPECT_GE(host_size, static_cast<size_t>(4 * kStride));
   EXPECT_LT(host_size, static_cast<size_t>(kNumBlocks * kStride));
   auto summary = manager.PoolStagingSummary();
@@ -268,7 +302,7 @@ TEST(PoolStagingTest, BoundedArenaLeasesAndAddressing) {
   EXPECT_EQ(summary[0].blocks_per_lease, 2);
   EXPECT_EQ(summary[0].free_slots, 4);
   // The transport's bounds span is the whole arena.
-  TF_ASSERT_OK_AND_ASSIGN(const absl::Span<const char> arena_span,
+  TF_ASSERT_OK_AND_ASSIGN(const absl::Span<const uint8_t> arena_span,
                        manager.GetBlockArrayHostSpan(/*block_array_idx=*/0, 0));
   EXPECT_EQ(arena_span.size(), static_cast<size_t>(4 * kStride));
 
@@ -304,7 +338,9 @@ TEST(PoolStagingTest, BoundedArenaLeasesAndAddressing) {
   entry->set_size_bytes(16);
   status = manager_host.RegisterActivePlan(7, request, /*is_sender=*/false);
   ABSL_ASSERT_OK(status);
-  uint8_t* host_base = manager.GetHostPointer(/*layer_idx=*/0, 0);
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> host_base_buffer,
+                       manager.GetHostBuffer(/*layer_idx=*/0, 0));
+  uint8_t* host_base = host_base_buffer.data();
   std::vector<transport::BlockChunk> chunks = manager.GetBlockChunks(
       /*layer_idx=*/0, /*shard_idx=*/0, std::vector<int64_t>{9},
       /*total_bytes=*/16, /*uuid=*/7, /*sender_node_id=*/0);
@@ -357,10 +393,10 @@ TEST(PoolStagingTest, FallsBackToFullMirrorWithoutHintsOrLeases) {
         manager.RegisterPools({pool}, /*staging_leases=*/variant == 0 ? 2 : 0);
     ABSL_ASSERT_OK(status);
     EXPECT_FALSE(manager.PoolStorageStagingBounded(0));
-    EXPECT_GE(manager.GetHostSize(0, 0),
-              static_cast<size_t>(kStride * kNumBlocks));
+    TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> host, manager.GetHostBuffer(0, 0));
+    EXPECT_GE(host.size(), static_cast<size_t>(kStride * kNumBlocks));
     TF_ASSERT_OK_AND_ASSIGN(auto ref, manager.GetPoolBlockRef(0, 0, 9));
-    EXPECT_EQ(ref.ptr, manager.GetHostPointer(0, 0) + 9 * kStride);
+    EXPECT_EQ(ref.ptr, host.data() + 9 * kStride);
     // Leases are no-ops on unbounded storages.
     ABSL_EXPECT_OK(manager.AcquirePoolStagingLease(
         1, 0, std::vector<int64_t>{9}, absl::Milliseconds(1)));
@@ -415,7 +451,8 @@ TEST(PoolStagingTest, SmallPoolIdentitySharedStorageAndStrideMismatch) {
   }
   ABSL_ASSERT_OK(
       shared_host.RegisterActivePlan(5, request, /*is_sender=*/false));
-  uint8_t* base = shared.GetHostPointer(0, 0);
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> host, shared.GetHostBuffer(0, 0));
+  uint8_t* base = host.data();
   auto conv_chunks =
       shared.GetBlockChunks(/*layer_idx=*/0, 0, std::vector<int64_t>{20}, 16, 5,
                             /*sender_node_id=*/0);
@@ -645,8 +682,10 @@ TEST(PoolStagingTest, PoolHostBaseAddrs) {
                             full.PoolHostBaseAddrs(/*uuid=*/1, pool_idx));
     ASSERT_EQ(addrs.host_base_addrs_size(), 2);
     for (size_t sh = 0; sh < 2; ++sh) {
+      TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> shard_buffer,
+                           full.GetHostBuffer(0, sh));
       EXPECT_EQ(addrs.host_base_addrs(sh),
-                reinterpret_cast<uint64_t>(full.GetHostPointer(0, sh)) +
+                reinterpret_cast<uint64_t>(shard_buffer.data()) +
                     full.pool(pool_idx)->base_offset_bytes);
     }
   }
@@ -767,20 +806,23 @@ TEST(PoolStagingTest, BoundedHostLayersPoolStaging) {
       /*sender_node_id=*/0);
   ASSERT_EQ(chunks.size(), 1u);
   EXPECT_EQ(chunks[0].size, 16u);
-  uint8_t* expected_host_base = manager.GetHostPointer(/*layer_idx=*/1, 0);
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> layer1_buffer,
+                       manager.GetHostBuffer(/*layer_idx=*/1, 0));
+  uint8_t* expected_host_base = layer1_buffer.data();
   EXPECT_EQ(chunks[0].ptr, expected_host_base + 1 * kStride);
   for (size_t i = 0; i < kNumLayers; ++i) {
-    TF_ASSERT_OK_AND_ASSIGN(const absl::Span<const char> span,
+    TF_ASSERT_OK_AND_ASSIGN(const absl::Span<const uint8_t> span,
                          manager.GetBlockArrayHostSpan(i, 0, /*uuid=*/42));
-    EXPECT_EQ(span.data(),
-              reinterpret_cast<const char*>(manager.GetHostPointer(i % 2, 0)));
+    TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> host,
+                         manager.GetHostBuffer(i % 2, 0));
+    EXPECT_EQ(span.data(), host.data());
     EXPECT_EQ(span.size(), static_cast<size_t>(4 * kStride));
   }
   TF_ASSERT_OK_AND_ASSIGN(
-      const absl::Span<const char> span3,
+      const absl::Span<const uint8_t> span3,
       manager.GetBlockArrayHostSpan(/*block_array_idx=*/3, 0, /*uuid=*/42));
-  const char* chunk_begin = reinterpret_cast<const char*>(chunks[0].ptr);
-  ASSERT_EQ(span3.data(), reinterpret_cast<const char*>(expected_host_base));
+  const uint8_t* chunk_begin = chunks[0].ptr;
+  ASSERT_EQ(span3.data(), expected_host_base);
   EXPECT_EQ(span3.size(), static_cast<size_t>(4 * kStride));
   EXPECT_GE(chunk_begin, span3.data());
   EXPECT_LE(chunk_begin + chunks[0].size, span3.data() + span3.size());
@@ -856,12 +898,14 @@ TEST(PoolStagingTest, BoundedHostLayersUnboundedPoolBlocksHostPointerAndSize) {
       manager.GetBlockArrayHostSpan(/*block_array_idx=*/3, 0, /*uuid=*/0),
       StatusIs(absl::StatusCode::kFailedPrecondition,
                HasSubstr("without transfer uuid")));
-  uint8_t* expected_base = manager.GetHostPointer(/*layer_idx=*/1, 0) +
-                           static_cast<size_t>(kBaseOffset);
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> layer1_buffer,
+                       manager.GetHostBuffer(/*layer_idx=*/1, 0));
+  uint8_t* expected_base =
+      layer1_buffer.data() + static_cast<size_t>(kBaseOffset);
   TF_ASSERT_OK_AND_ASSIGN(
-      const absl::Span<const char> leased_span,
+      const absl::Span<const uint8_t> leased_span,
       manager.GetBlockArrayHostSpan(/*block_array_idx=*/3, 0, /*uuid=*/42));
-  EXPECT_EQ(leased_span.data(), reinterpret_cast<const char*>(expected_base));
+  EXPECT_EQ(leased_span.data(), expected_base);
   EXPECT_EQ(leased_span.size(), static_cast<size_t>(kStride * kNumBlocks));
 }
 
@@ -976,10 +1020,12 @@ TEST(PoolStagingTest, FullHostMirrorKeepsHeterogeneousStorageSizes) {
        DensePool("hidden", /*storage_index=*/1, /*base_offset=*/0, kLargeStride,
                  kNumBlocks, /*staging_blocks_per_request=*/0)},
       /*staging_leases=*/0));
-  EXPECT_EQ(full_mirror.GetHostSize(0, 0),
-            static_cast<size_t>(kSmallStride * kNumBlocks));
-  EXPECT_EQ(full_mirror.GetHostSize(1, 0),
-            static_cast<size_t>(kLargeStride * kNumBlocks));
+  EXPECT_THAT(
+      full_mirror.GetHostBuffer(0, 0),
+      IsOkAndHolds(SizeIs(static_cast<size_t>(kSmallStride * kNumBlocks))));
+  EXPECT_THAT(
+      full_mirror.GetHostBuffer(1, 0),
+      IsOkAndHolds(SizeIs(static_cast<size_t>(kLargeStride * kNumBlocks))));
 
   StagingTestManager bounded_layers(/*num_layers=*/2, /*num_shards=*/1,
                                     /*slice_byte_size=*/kSmallStride,
@@ -994,8 +1040,9 @@ TEST(PoolStagingTest, FullHostMirrorKeepsHeterogeneousStorageSizes) {
        DensePool("hidden", /*storage_index=*/1, /*base_offset=*/0, kLargeStride,
                  kNumBlocks, /*staging_blocks_per_request=*/0)},
       /*staging_leases=*/0));
-  EXPECT_EQ(bounded_layers.GetHostSize(0, 0),
-            static_cast<size_t>(kLargeStride * kNumBlocks));
+  EXPECT_THAT(
+      bounded_layers.GetHostBuffer(0, 0),
+      IsOkAndHolds(SizeIs(static_cast<size_t>(kLargeStride * kNumBlocks))));
 }
 
 }  // namespace

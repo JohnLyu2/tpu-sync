@@ -50,6 +50,7 @@
 #include "tpu_sync/rpc/raiden_service.pb.h"
 #include "tpu_sync/transport/block_transport.h"
 #include "tpu_sync/transport/block_transport_delegate.h"
+#include "tpu_sync/transport/peer_endpoint.h"
 #include "tpu_sync/transport/transfer_session.h"
 
 namespace tpu_raiden {
@@ -199,7 +200,7 @@ class KVCacheManagerBase : public tpu_raiden::RaidenManagerBase {
   // not yet executed by this call; data rests in the peer's staging blocks and
   // the receiver's own machinery must move it to HBM (Phase 2).
   virtual absl::StatusOr<raiden::PjRtCopyFuture> H2dWrite(
-      absl::string_view peer,
+      transport::PeerEndpoint peer,
       const std::vector<int64_t>& src_host_offsets_major_dim,
       const std::vector<int64_t>& dst_host_offsets_major_dim,
       const std::vector<int64_t>& dst_device_offsets_major_dim,
@@ -209,7 +210,7 @@ class KVCacheManagerBase : public tpu_raiden::RaidenManagerBase {
   // flow-ordered: remote host source -> LOCAL host staging (bridge, explicit;
   // caller-owned, never aliased to the remote id) -> local HBM destination.
   virtual absl::StatusOr<raiden::PjRtCopyFuture> H2dRead(
-      absl::string_view peer,
+      transport::PeerEndpoint peer,
       const std::vector<int64_t>& src_host_offsets_major_dim,
       const std::vector<int64_t>& dst_host_offsets_major_dim,
       const std::vector<int64_t>& dst_device_offsets_major_dim,
@@ -231,7 +232,7 @@ class KVCacheManagerBase : public tpu_raiden::RaidenManagerBase {
   // flow-ordered: local HBM source -> LOCAL host staging (bridge, explicit;
   // caller-owned, never aliased to the remote id) -> remote host destination.
   virtual absl::StatusOr<raiden::PjRtCopyFuture> D2hWrite(
-      absl::string_view peer,
+      transport::PeerEndpoint peer,
       const std::vector<int64_t>& src_device_offsets_major_dim,
       const std::vector<int64_t>& src_host_offsets_major_dim,
       const std::vector<int64_t>& dst_host_offsets_major_dim,
@@ -252,22 +253,22 @@ class KVCacheManagerBase : public tpu_raiden::RaidenManagerBase {
 
   // Symmetrical H2H writes E2E
   virtual absl::StatusOr<std::pair<std::vector<int>, raiden::PjRtCopyFuture>>
-  H2hWrite(const std::vector<std::string>& peers,
+  H2hWrite(const std::vector<transport::PeerEndpoint>& peers,
            const std::vector<int>& src_block_ids,
            const std::vector<int>& dst_block_ids = {}, uint64_t uuid = 0,
            int layer_idx = -1);
 
   virtual absl::StatusOr<std::pair<std::vector<int>, raiden::PjRtCopyFuture>>
-  H2hWrite(std::string peer, const std::vector<int>& src_block_ids,
+  H2hWrite(transport::PeerEndpoint peer, const std::vector<int>& src_block_ids,
            const std::vector<int>& dst_block_ids = {}, uint64_t uuid = 0,
            int layer_idx = -1);
 
   virtual absl::StatusOr<std::pair<std::vector<int>, raiden::PjRtCopyFuture>>
-  H2hRead(const std::vector<std::string>& peers,
+  H2hRead(const std::vector<transport::PeerEndpoint>& peers,
           const std::vector<int>& src_block_ids);
 
   virtual absl::StatusOr<std::pair<std::vector<int>, raiden::PjRtCopyFuture>>
-  H2hRead(std::string peer, const std::vector<int>& src_block_ids);
+  H2hRead(transport::PeerEndpoint peer, const std::vector<int>& src_block_ids);
 
   virtual std::string worker_id() const {
     if (!worker_id_.empty()) return worker_id_;
@@ -323,7 +324,7 @@ class KVCacheManagerBase : public tpu_raiden::RaidenManagerBase {
       int staging_block_id) const;
 
   virtual absl::StatusOr<raiden::PjRtCopyFuture> H2hReadExplicit(
-      std::string peer, const std::vector<int>& src_block_ids,
+      transport::PeerEndpoint peer, const std::vector<int>& src_block_ids,
       const std::vector<int>& local_block_ids,
       const std::vector<uint8_t*>& explicit_dst_ptrs, int parallelism = 1,
       tpu_raiden::transport::MajorOrder major_order =
@@ -545,8 +546,9 @@ class KVCacheManagerBase : public tpu_raiden::RaidenManagerBase {
   // returns kOutOfRange when |shard_idx| is past num_shards(), and
   // kFailedPrecondition when the storage has no host buffer or the pool does
   // not fit it. Without explicit pools, returns an OK empty span when the
-  // storage has no host buffer.
-  absl::StatusOr<absl::Span<const char>> GetBlockArrayHostSpan(
+  // storage has no host buffer, and kOutOfRange when the host layer does not
+  // exist or has no shards.
+  absl::StatusOr<absl::Span<const uint8_t>> GetBlockArrayHostSpan(
       size_t block_array_idx, size_t shard_idx, uint64_t uuid = 0) override;
 
   int64_t LayerBlockByteSize(size_t layer_idx) const;
@@ -557,6 +559,9 @@ class KVCacheManagerBase : public tpu_raiden::RaidenManagerBase {
   absl::StatusOr<uintptr_t> GetBlockHostPointerValue(size_t layer_idx,
                                                      size_t shard_idx,
                                                      int block_id);
+
+  int GetHostFd(size_t layer_idx, size_t shard_idx) const;
+  int64_t GetHostFdOffset(size_t layer_idx, size_t shard_idx) const;
 
   // Registers explicit block pools over the wrapped storages. Until this is
   // called the manager exposes one implicit pool per constructor storage (tag
@@ -965,12 +970,6 @@ class KVCacheManagerBase : public tpu_raiden::RaidenManagerBase {
   // Snapshot of uuid's lease on storage_idx (nullptr if none / unbounded).
   std::shared_ptr<const PoolStagingLease> PoolStagingLeaseSnapshot(
       size_t storage_idx, uint64_t uuid) const;
-  // Host address of pool block `block_id` (shard `shard_idx`) = storage host
-  // base + (slot or block) x stride + pool.base_offset. Bounded storages need
-  // a lease for `uuid` covering block_id.
-  absl::StatusOr<uint8_t*> PoolBlockHostBase(const PoolSpec& pool,
-                                             size_t shard_idx, int64_t block_id,
-                                             std::optional<uint64_t> uuid);
 
   HostBufferAllocator host_allocator_ = nullptr;
 

@@ -151,6 +151,7 @@ class JobEntity:
     self.transfer_rank: Optional[int] = None
     self.variables: Optional[list[Any]] = None
     self.computed_phys_mesh: Optional[list[int]] = None
+    self.peregrine_endpoints: list[str] = []
 
     initial_rep = getattr(unit, "job_replica_id", "") or ""
     if shards and initial_rep:
@@ -517,6 +518,7 @@ class JobEntity:
       transfer_rank: Optional[int] = None,
       variables: Optional[list[Any]] = None,
       unit: Optional[RaidenId] = None,
+      peregrine_endpoints: Sequence[str] = (),
   ) -> None:
     """Updates host registration (`unit.job_replica_id`), shards, and endpoints."""
     if unit is not None:
@@ -558,6 +560,7 @@ class JobEntity:
     self.transfer_parallelism = transfer_parallelism
     self.transfer_rank = transfer_rank
     self.variables = variables
+    self.peregrine_endpoints = list(peregrine_endpoints)
     if self._on_update is not None:
       self._on_update(self)
 
@@ -582,6 +585,7 @@ class JobEntity:
     reg_req.mesh_axes.extend(self.mesh_axes or ())
     reg_req.layout.extend(self.layout or ())
     reg_req.global_shape.extend(self.global_shape or ())
+    reg_req.peregrine_endpoints.extend(self.peregrine_endpoints)
     for pool in self.pool_manifest or ():
       reg_req.pools.add().CopyFrom(pool)
     if self.variables is not None:
@@ -1052,6 +1056,15 @@ class JobEntity:
     owned_shards_key = (
         tuple(sorted(owned_shards)) if owned_shards is not None else None
     )
+    peer_control_endpoints_map = transfer_plan.peer_control_endpoints
+    if is_sender and peer_control_endpoints_map:
+      peer_control_endpoints_key = transfer_plan.peer_control_endpoints_key
+      if peer_control_endpoints_key is None:
+        peer_control_endpoints_key = tuple(
+            sorted(peer_control_endpoints_map.items())
+        )
+    else:
+      peer_control_endpoints_key = ()
     cache_key = (
         target_id,
         address,
@@ -1068,6 +1081,7 @@ class JobEntity:
         is_ws,
         ep_count,
         include_recv_sched,
+        peer_control_endpoints_key,
     )
     steady_key = (
         target_id,
@@ -1084,6 +1098,7 @@ class JobEntity:
         is_ws,
         ep_count,
         include_recv_sched,
+        peer_control_endpoints_key,
     )
     template_key = (
         "__template__",
@@ -1102,6 +1117,7 @@ class JobEntity:
         int(transfer_plan.parallelism or 0),
         ep_count,
         include_recv_sched,
+        peer_control_endpoints_key,
     )
 
     if payload_cache is not None:
@@ -1369,6 +1385,19 @@ class JobEntity:
         and not start_req.shard_push_schedules
     ):
       return None
+
+    if is_sender and peer_control_endpoints_map:
+      pushed_peers: set[str] = set(peers)
+      for schedule_proto in start_req.shard_push_schedules.values():
+        for entry_proto in schedule_proto.entries:
+          if entry_proto.dst_peers:
+            pushed_peers.update(entry_proto.dst_peers)
+          elif entry_proto.dst_peer:
+            pushed_peers.add(entry_proto.dst_peer)
+      for peer in pushed_peers:
+        ctrl_ep = peer_control_endpoints_map.get(peer)
+        if ctrl_ep:
+          start_req.peer_control_endpoints[peer] = ctrl_ep
 
     start_req.uuid = int(uuid_val or 0)
     start_req.req_id = str(req_id_val or "")
@@ -2074,7 +2103,7 @@ class WeightSyncWorkerRpcClient(WorkerRpcClient):
   ):
     if control_pipe is None:
       control_pipe = control_pipe_client.ControlPipeClient(
-          backend=control_pipe_client.ControlPipeBackendType.GRPC,
+          backend=control_pipe_client.resolve_weight_sync_listener_backend(),
           name_resolver=name_resolver,
           use_legacy_tcp_framing=use_legacy_tcp_framing,
       )

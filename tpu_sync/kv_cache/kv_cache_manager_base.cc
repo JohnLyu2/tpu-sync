@@ -74,8 +74,8 @@
 #include "tpu_sync/core/staging_arena.h"
 #include "tpu_sync/core/tpu_utils.h"
 #include "tpu_sync/kv_cache/backends/backend.h"
-#include "tpu_sync/kv_cache/backends/storage/posix_backend.h"
 #include "tpu_sync/kv_cache/host_meminfo.h"
+#include "tpu_sync/kv_cache/kv_backend_factory.h"
 #include "tpu_sync/kv_cache/kv_cache_store_backend_factory.h"
 #include "tpu_sync/kv_cache/logical_block_manager.h"
 #include "tpu_sync/kv_cache/pool_layout.h"
@@ -85,6 +85,7 @@
 #include "tpu_sync/telemetry/metrics_backend.h"
 #include "tpu_sync/transport/block_transport.h"
 #include "tpu_sync/transport/block_transport_delegate.h"
+#include "tpu_sync/transport/peer_endpoint.h"
 #include "tpu_sync/transport/transfer_session.h"
 
 namespace tpu_raiden {
@@ -1002,6 +1003,8 @@ KVCacheManagerBase::AllocateHostLayers(
         }
         shard_info.host_ptr = allocation.ptr;
         shard_info.host_size = allocation.size;
+        shard_info.host_fd = allocation.fd;
+        shard_info.host_fd_offset = allocation.fd_offset;
         shard_info.host_owner = std::move(allocation.owner);
       } else {
         void* ptr = nullptr;
@@ -1430,7 +1433,7 @@ absl::StatusOr<raiden::PjRtCopyFuture> KVCacheManagerBase::D2hSyncDispatch(
 }
 
 absl::StatusOr<raiden::PjRtCopyFuture> KVCacheManagerBase::H2dWrite(
-    absl::string_view peer,
+    transport::PeerEndpoint peer,
     const std::vector<int64_t>& src_host_offsets_major_dim,
     const std::vector<int64_t>& dst_host_offsets_major_dim,
     const std::vector<int64_t>& dst_device_offsets_major_dim,
@@ -1461,9 +1464,8 @@ absl::StatusOr<raiden::PjRtCopyFuture> KVCacheManagerBase::H2dWrite(
   // is not yet executed by this call; dst_device_offsets_major_dim identifies
   // the eventual remote HBM destination for the receiver-side device copy.
   if (num_chunks == 1 || !push_pool_) {
-    ABSL_ASSIGN_OR_RETURN(
-        auto h2h_res,
-        H2hWrite(std::string(peer), src_block_ids, staging_block_ids));
+    ABSL_ASSIGN_OR_RETURN(auto h2h_res, H2hWrite(std::move(peer), src_block_ids,
+                                                 staging_block_ids));
     return h2h_res.second;
   }
 
@@ -1472,7 +1474,7 @@ absl::StatusOr<raiden::PjRtCopyFuture> KVCacheManagerBase::H2dWrite(
       num_chunks, std::move(promise), raiden::BufferHolders{});
 
   std::shared_ptr<NumaThreadPool> pool = push_pool_;
-  std::string peer_str(peer);
+  transport::PeerEndpoint peer_str = std::move(peer);
   for (size_t i = 0; i < num_chunks; ++i) {
     int src_block_id = src_block_ids[i];
     int staging_block_id = staging_block_ids[i];
@@ -1495,7 +1497,7 @@ absl::StatusOr<raiden::PjRtCopyFuture> KVCacheManagerBase::H2dWrite(
 }
 
 absl::StatusOr<raiden::PjRtCopyFuture> KVCacheManagerBase::H2dRead(
-    absl::string_view peer,
+    transport::PeerEndpoint peer,
     const std::vector<int64_t>& src_host_offsets_major_dim,
     const std::vector<int64_t>& dst_host_offsets_major_dim,
     const std::vector<int64_t>& dst_device_offsets_major_dim,
@@ -1526,7 +1528,7 @@ absl::StatusOr<raiden::PjRtCopyFuture> KVCacheManagerBase::H2dRead(
   if (num_chunks == 1 || !pull_pool_) {
     ABSL_ASSIGN_OR_RETURN(
         auto h2h_fut,
-        H2hReadExplicit(std::string(peer), src_block_ids, staging_block_ids,
+        H2hReadExplicit(std::move(peer), src_block_ids, staging_block_ids,
                         /*explicit_dst_ptrs=*/{}));
     ABSL_RETURN_IF_ERROR(h2h_fut.Await());
 
@@ -1546,7 +1548,7 @@ absl::StatusOr<raiden::PjRtCopyFuture> KVCacheManagerBase::H2dRead(
   auto state = std::make_shared<TransferPipelinedState>(
       num_chunks, std::move(promise), std::move(all_holds));
 
-  std::string peer_str(peer);
+  transport::PeerEndpoint peer_str = std::move(peer);
   for (size_t i = 0; i < num_chunks; ++i) {
     int src_block_id = src_block_ids[i];
     int staging_block_id = staging_block_ids[i];
@@ -1604,7 +1606,7 @@ absl::StatusOr<raiden::PjRtCopyFuture> KVCacheManagerBase::H2dRead(
 }
 
 absl::StatusOr<raiden::PjRtCopyFuture> KVCacheManagerBase::D2hWrite(
-    absl::string_view peer,
+    transport::PeerEndpoint peer,
     const std::vector<int64_t>& src_device_offsets_major_dim,
     const std::vector<int64_t>& src_host_offsets_major_dim,
     const std::vector<int64_t>& dst_host_offsets_major_dim,
@@ -1641,7 +1643,7 @@ absl::StatusOr<raiden::PjRtCopyFuture> KVCacheManagerBase::D2hWrite(
 
     ABSL_ASSIGN_OR_RETURN(
         auto h2h_res,
-        H2hWrite(std::string(peer), staging_block_ids, dst_block_ids));
+        H2hWrite(std::move(peer), staging_block_ids, dst_block_ids));
     return h2h_res.second;
   }
 
@@ -1689,7 +1691,7 @@ absl::StatusOr<raiden::PjRtCopyFuture> KVCacheManagerBase::D2hWrite(
       num_chunks, std::move(promise), std::move(all_holds));
 
   std::shared_ptr<NumaThreadPool> pool = push_pool_;
-  std::string peer_str(peer);
+  transport::PeerEndpoint peer_str = std::move(peer);
   for (size_t i = 0; i < num_chunks; ++i) {
     int staging_block_id = chunks[i].staging_block_id;
     int dst_block_id = chunks[i].dst_block_id;
@@ -1770,7 +1772,7 @@ KVCacheManagerBase::D2hAutoAllocate(
 }
 
 absl::StatusOr<std::pair<std::vector<int>, raiden::PjRtCopyFuture>>
-KVCacheManagerBase::H2hWrite(const std::vector<std::string>& peers,
+KVCacheManagerBase::H2hWrite(const std::vector<transport::PeerEndpoint>& peers,
                              const std::vector<int>& src_block_ids,
                              const std::vector<int>& dst_block_ids,
                              uint64_t uuid, int layer_idx) {
@@ -1783,16 +1785,16 @@ KVCacheManagerBase::H2hWrite(const std::vector<std::string>& peers,
 }
 
 absl::StatusOr<std::pair<std::vector<int>, raiden::PjRtCopyFuture>>
-KVCacheManagerBase::H2hWrite(std::string peer,
+KVCacheManagerBase::H2hWrite(transport::PeerEndpoint peer,
                              const std::vector<int>& src_block_ids,
                              const std::vector<int>& dst_block_ids,
                              uint64_t uuid, int layer_idx) {
-  return H2hWrite(std::vector<std::string>{std::move(peer)}, src_block_ids,
-                  dst_block_ids, uuid, layer_idx);
+  return H2hWrite(std::vector<transport::PeerEndpoint>{std::move(peer)},
+                  src_block_ids, dst_block_ids, uuid, layer_idx);
 }
 
 absl::StatusOr<std::pair<std::vector<int>, raiden::PjRtCopyFuture>>
-KVCacheManagerBase::H2hRead(const std::vector<std::string>& peers,
+KVCacheManagerBase::H2hRead(const std::vector<transport::PeerEndpoint>& peers,
                             const std::vector<int>& src_block_ids) {
   ABSL_ASSIGN_OR_RETURN(std::vector<int> allocated_ids,
                         H2hReadDirect(peers, src_block_ids));
@@ -1802,9 +1804,10 @@ KVCacheManagerBase::H2hRead(const std::vector<std::string>& peers,
 }
 
 absl::StatusOr<std::pair<std::vector<int>, raiden::PjRtCopyFuture>>
-KVCacheManagerBase::H2hRead(std::string peer,
+KVCacheManagerBase::H2hRead(transport::PeerEndpoint peer,
                             const std::vector<int>& src_block_ids) {
-  return H2hRead(std::vector<std::string>{std::move(peer)}, src_block_ids);
+  return H2hRead(std::vector<transport::PeerEndpoint>{std::move(peer)},
+                 src_block_ids);
 }
 
 // Pulls remote host blocks into EXPLICIT local blocks.
@@ -1820,7 +1823,7 @@ KVCacheManagerBase::H2hRead(std::string peer,
 // gate to find. See current_work/global_prefix_cache_0727/
 // uuid_readiness_gate_issue.md.
 absl::StatusOr<raiden::PjRtCopyFuture> KVCacheManagerBase::H2hReadExplicit(
-    std::string peer, const std::vector<int>& src_block_ids,
+    transport::PeerEndpoint peer, const std::vector<int>& src_block_ids,
     const std::vector<int>& local_block_ids,
     const std::vector<uint8_t*>& explicit_dst_ptrs, int parallelism,
     tpu_raiden::transport::MajorOrder major_order,
@@ -1833,7 +1836,7 @@ absl::StatusOr<raiden::PjRtCopyFuture> KVCacheManagerBase::H2hReadExplicit(
   }
   ABSL_ASSIGN_OR_RETURN(
       std::vector<int> allocated_ids,
-      transport->SyncPull({peer}, src_block_ids, local_block_ids,
+      transport->SyncPull({std::move(peer)}, src_block_ids, local_block_ids,
                           explicit_dst_ptrs, parallelism, major_order,
                           on_block_received, kLeaseAuthorizedPullUuid));
   return raiden::PjRtCopyFuture(std::vector<raiden::BufferHolder>{});
@@ -1854,6 +1857,8 @@ void KVCacheManagerBase::SetExternalHostBuffer(
           new_total += new_size;
           layers_[l].shards[sh].host_ptr = reinterpret_cast<uint8_t*>(host_ptr);
           layers_[l].shards[sh].host_size = new_size;
+          layers_[l].shards[sh].host_fd = -1;
+          layers_[l].shards[sh].host_fd_offset = 0;
         }
         idx++;
       }
@@ -2191,19 +2196,21 @@ absl::StatusOr<size_t> KVCacheManagerBase::ResolveBlockArrayHostLayer(
   return host_layer_idx;
 }
 
-absl::StatusOr<absl::Span<const char>>
+absl::StatusOr<absl::Span<const uint8_t>>
 KVCacheManagerBase::GetBlockArrayHostSpan(size_t block_array_idx,
                                           size_t shard_idx, uint64_t uuid) {
   ABSL_ASSIGN_OR_RETURN(const size_t host_layer_idx,
                         ResolveBlockArrayHostLayer(block_array_idx, uuid));
-  const uint8_t* storage_base = GetHostPointer(host_layer_idx, shard_idx);
+  const absl::StatusOr<absl::Span<const uint8_t>> host_buffer =
+      std::as_const(*this).GetHostBuffer(host_layer_idx, shard_idx);
   if (!explicit_pools_) {
-    if (storage_base == nullptr) {
-      // Same contract as the delegate default: no flat host base.
-      return absl::Span<const char>();
+    if (absl::IsFailedPrecondition(host_buffer.status())) {
+      // Same contract as the delegate default: a storage without a host
+      // buffer exposes no flat host base.
+      return absl::Span<const uint8_t>();
     }
-    return absl::Span<const char>(reinterpret_cast<const char*>(storage_base),
-                                  GetHostSize(host_layer_idx, shard_idx));
+    ABSL_RETURN_IF_ERROR(host_buffer.status());
+    return *host_buffer;
   }
   const PoolSpec& pool = pools_[block_array_idx];
   if (shard_idx >= num_shards_) {
@@ -2211,14 +2218,17 @@ KVCacheManagerBase::GetBlockArrayHostSpan(size_t block_array_idx,
         absl::StrCat("shard_idx ", shard_idx, " out of range for num_shards ",
                      num_shards_, " on pool ", block_array_idx));
   }
-  if (storage_base == nullptr) {
+  if (!host_buffer.ok()) {
     return absl::FailedPreconditionError(
         absl::StrCat("pool ", block_array_idx, " storage ", pool.storage_index,
                      " host layer ", host_layer_idx, " shard ", shard_idx,
-                     " has no host buffer"));
+                     " has no host buffer: ", host_buffer.status().message()));
   }
-  const char* ptr =
-      reinterpret_cast<const char*>(storage_base) + pool.base_offset_bytes;
+  if (pool.base_offset_bytes < 0) {
+    return absl::FailedPreconditionError(absl::StrCat(
+        "pool ", block_array_idx, " has negative base_offset_bytes ",
+        pool.base_offset_bytes));
+  }
   const size_t base_offset = static_cast<size_t>(pool.base_offset_bytes);
   {
     // Bounded staging: the addressable host span is the whole arena (leased
@@ -2229,7 +2239,7 @@ KVCacheManagerBase::GetBlockArrayHostSpan(size_t block_array_idx,
       const PoolStagingStorage& st = pool_staging_[pool.storage_index];
       const uint64_t arena = static_cast<uint64_t>(st.num_slots) *
                              static_cast<uint64_t>(st.stride_bytes);
-      const size_t host_buffer_size = GetHostSize(host_layer_idx, shard_idx);
+      const size_t host_buffer_size = host_buffer->size();
       if (arena > host_buffer_size || base_offset > arena) {
         return absl::FailedPreconditionError(absl::StrCat(
             "Staging arena of pool ", block_array_idx, " (", arena,
@@ -2237,11 +2247,12 @@ KVCacheManagerBase::GetBlockArrayHostSpan(size_t block_array_idx,
             host_layer_idx, " shard ", shard_idx, " (", host_buffer_size,
             " bytes)"));
       }
-      return absl::Span<const char>(ptr,
-                                    static_cast<size_t>(arena - base_offset));
+      return absl::Span<const uint8_t>(
+          host_buffer->data() + base_offset,
+          static_cast<size_t>(arena - base_offset));
     }
   }
-  const size_t storage_size = GetHostSize(host_layer_idx, shard_idx);
+  const size_t storage_size = host_buffer->size();
   const int64_t storage_end = pool.storage_extent_end_bytes();
   if (storage_end < pool.base_offset_bytes ||
       static_cast<uint64_t>(storage_end) > storage_size ||
@@ -2251,8 +2262,9 @@ KVCacheManagerBase::GetBlockArrayHostSpan(size_t block_array_idx,
         ") of pool ", block_array_idx, " does not fit host layer ",
         host_layer_idx, " shard ", shard_idx, " (", storage_size, " bytes)"));
   }
-  return absl::Span<const char>(
-      ptr, static_cast<size_t>(storage_end - pool.base_offset_bytes));
+  return absl::Span<const uint8_t>(
+      host_buffer->data() + base_offset,
+      static_cast<size_t>(storage_end - pool.base_offset_bytes));
 }
 
 int64_t KVCacheManagerBase::LayerBlockByteSize(size_t layer_idx) const {
@@ -2268,17 +2280,33 @@ absl::StatusOr<uintptr_t> KVCacheManagerBase::GetBlockHostPointerValue(
     return absl::InvalidArgumentError("block_id must be non-negative");
   }
   const size_t block_bytes = this->block_bytes(layer_idx);
-  const size_t host_size = GetHostSize(layer_idx, shard_idx);
-  const uint8_t* base = GetHostPointer(layer_idx, shard_idx);
-  if (base == nullptr) {
-    return absl::OutOfRangeError("layer or shard index out of range");
-  }
+  ABSL_ASSIGN_OR_RETURN(
+      const absl::Span<const uint8_t> host_buffer,
+      std::as_const(*this).GetHostBuffer(layer_idx, shard_idx));
+  const size_t host_size = host_buffer.size();
   const size_t block = static_cast<size_t>(block_id);
   if (block_bytes == 0 || block > host_size / block_bytes ||
       block * block_bytes + block_bytes > host_size) {
     return absl::OutOfRangeError("block range exceeds host buffer");
   }
-  return reinterpret_cast<uintptr_t>(base + block * block_bytes);
+  return reinterpret_cast<uintptr_t>(host_buffer.data() + block * block_bytes);
+}
+
+int KVCacheManagerBase::GetHostFd(size_t layer_idx, size_t shard_idx) const {
+  if (layer_idx >= layers_.size() || layers_[layer_idx].shards.empty()) {
+    return -1;
+  }
+  size_t local_idx = shard_idx % layers_[layer_idx].shards.size();
+  return layers_[layer_idx].shards[local_idx].host_fd;
+}
+
+int64_t KVCacheManagerBase::GetHostFdOffset(size_t layer_idx,
+                                            size_t shard_idx) const {
+  if (layer_idx >= layers_.size() || layers_[layer_idx].shards.empty()) {
+    return 0;
+  }
+  size_t local_idx = shard_idx % layers_[layer_idx].shards.size();
+  return layers_[layer_idx].shards[local_idx].host_fd_offset;
 }
 
 void KVCacheManagerBase::EnsureImplicitPools() const {
@@ -2293,9 +2321,24 @@ void KVCacheManagerBase::EnsureImplicitPools() const {
     if (stride <= 0) {
       continue;
     }
-    const size_t host_size =
-        const_cast<KVCacheManagerBase*>(this)->GetHostSize(storage_idx, 0);
-    const int64_t num_blocks = static_cast<int64_t>(host_size) / stride;
+    if (storage_idx >= layers_.size()) {
+      // Bounded staging: storages at or past num_host_layers() have no host
+      // layer, so there is nothing to mirror.
+      continue;
+    }
+    const absl::StatusOr<absl::Span<const uint8_t>> host_buffer =
+        GetHostBuffer(storage_idx, /*shard_idx=*/0);
+    if (absl::IsFailedPrecondition(host_buffer.status())) {
+      // The storage has no host buffer, so there is nothing to mirror.
+      continue;
+    }
+    if (!host_buffer.ok()) {
+      LOG(ERROR) << "No implicit pool for storage " << storage_idx << ": "
+                 << host_buffer.status();
+      continue;
+    }
+    const int64_t num_blocks =
+        static_cast<int64_t>(host_buffer->size()) / stride;
     if (num_blocks <= 0) {
       continue;
     }
@@ -2342,7 +2385,7 @@ absl::Status KVCacheManagerBase::EnsureHostMirrorCovers(size_t storage_idx,
     const size_t prev_size = shard_info.host_size;
     if (host_allocator_) {
       ABSL_ASSIGN_OR_RETURN(HostBufferAllocation allocation,
-                            host_allocator_(alloc_size, nullptr));
+                            host_allocator_(alloc_size, shard_info.device));
       if (allocation.ptr == nullptr || allocation.size < alloc_size) {
         return absl::InternalError(absl::StrCat(
             "host allocator returned undersized buffer for pool mirror: ",
@@ -2353,6 +2396,8 @@ absl::Status KVCacheManagerBase::EnsureHostMirrorCovers(size_t storage_idx,
       }
       shard_info.host_ptr = allocation.ptr;
       shard_info.host_size = allocation.size;
+      shard_info.host_fd = allocation.fd;
+      shard_info.host_fd_offset = allocation.fd_offset;
       shard_info.host_owner = std::move(allocation.owner);
       shard_info.owned_host_buffer = {nullptr, [](void*) {}};
       old_total += prev_size;
@@ -2372,6 +2417,8 @@ absl::Status KVCacheManagerBase::EnsureHostMirrorCovers(size_t storage_idx,
               static_cast<uint8_t*>(ptr), [](void* p) { free(p); });
       shard_info.host_ptr = shard_info.owned_host_buffer.get();
       shard_info.host_size = alloc_size;
+      shard_info.host_fd = -1;
+      shard_info.host_fd_offset = 0;
       shard_info.host_owner.reset();
       old_total += prev_size;
       new_total += alloc_size;
@@ -2621,53 +2668,6 @@ KVCacheManagerBase::PoolStagingSummary() const {
   return out;
 }
 
-absl::StatusOr<uint8_t*> KVCacheManagerBase::PoolBlockHostBase(
-    const PoolSpec& pool, size_t shard_idx, int64_t block_id,
-    std::optional<uint64_t> uuid) {
-  if (block_id < 0 || block_id >= pool.num_blocks) {
-    return absl::OutOfRangeError(
-        absl::StrCat("block_id ", block_id, " out of range for pool ", pool.tag,
-                     ": num_blocks=", pool.num_blocks));
-  }
-  uint8_t* storage_base = GetHostPointer(pool.storage_index, shard_idx);
-  if (storage_base == nullptr) {
-    return absl::FailedPreconditionError("host pointer is null");
-  }
-  std::shared_ptr<const PoolStagingLease> lease;
-  {
-    absl::MutexLock l(staging_mu_);
-    if (pool.storage_index < pool_staging_.size() &&
-        pool_staging_[pool.storage_index].bounded) {
-      if (!uuid.has_value()) {
-        return absl::FailedPreconditionError(absl::StrCat(
-            "pool ", pool.tag, " storage ", pool.storage_index,
-            " uses bounded host staging: a transfer uuid with a lease is "
-            "required to address block ",
-            block_id));
-      }
-      auto it = pool_staging_[pool.storage_index].leases.find(*uuid);
-      if (it == pool_staging_[pool.storage_index].leases.end()) {
-        return absl::FailedPreconditionError(
-            absl::StrCat("pool staging: uuid ", *uuid,
-                         " holds no lease on storage ", pool.storage_index));
-      }
-      lease = it->second;
-    }
-  }
-  if (lease == nullptr) {
-    return storage_base + pool.base_offset_bytes +
-           block_id * pool.block_stride_bytes;
-  }
-  auto slot_it = lease->slot_by_block.find(block_id);
-  if (slot_it == lease->slot_by_block.end()) {
-    return absl::FailedPreconditionError(
-        absl::StrCat("pool staging: uuid ", *uuid, " lease on storage ",
-                     pool.storage_index, " does not cover block ", block_id));
-  }
-  return storage_base + pool.base_offset_bytes +
-         static_cast<int64_t>(slot_it->second) * pool.block_stride_bytes;
-}
-
 absl::Status KVCacheManagerBase::RegisterPools(std::vector<PoolSpec> pools) {
   return RegisterPools(std::move(pools), /*staging_leases=*/0);
 }
@@ -2695,11 +2695,21 @@ absl::Status KVCacheManagerBase::RegisterPools(std::vector<PoolSpec> pools,
         buffer_holds_[pool.storage_index].physical_size > 0) {
       storage_bytes =
           static_cast<int64_t>(buffer_holds_[pool.storage_index].physical_size);
-    } else {
-      const size_t host_size = GetHostSize(pool.storage_index, 0);
-      if (host_size > 0) {
-        storage_bytes = static_cast<int64_t>(host_size);
+    } else if (pool.storage_index < layers_.size()) {
+      // Storages at or past num_host_layers() (bounded staging) have no host
+      // layer and skip this branch, so their size stays unknown.
+      const absl::StatusOr<absl::Span<const uint8_t>> host_buffer =
+          std::as_const(*this).GetHostBuffer(pool.storage_index,
+                                             /*shard_idx=*/0);
+      if (host_buffer.ok() && !host_buffer->empty()) {
+        storage_bytes = static_cast<int64_t>(host_buffer->size());
+      } else if (!host_buffer.ok() &&
+                 !absl::IsFailedPrecondition(host_buffer.status())) {
+        return absl::InvalidArgumentError(absl::StrCat(
+            "invalid pool ", pool_idx, ": ", host_buffer.status().message()));
       }
+      // Otherwise the host buffer is missing (FailedPrecondition) or empty,
+      // and the size stays unknown.
     }
     absl::Status status = pool.Validate(storage_bytes);
     if (!status.ok()) {
@@ -3461,10 +3471,18 @@ KVCacheManagerBase::GetBlockChunks(size_t layer_idx, size_t shard_idx,
     } else if (layers_.size() < num_layers_) {
       return {};
     }
-    storage_base = GetHostPointer(host_layer_idx, shard_idx);
-    if (storage_base == nullptr) {
+    const absl::StatusOr<absl::Span<uint8_t>> storage =
+        GetHostBuffer(host_layer_idx, shard_idx);
+    if (absl::IsFailedPrecondition(storage.status())) {
+      // The storage has no host buffer: there is nothing to address.
       return {};
     }
+    if (!storage.ok()) {
+      LOG(ERROR) << "No block chunks for pool " << layer_idx << " host layer "
+                 << host_layer_idx << ": " << storage.status();
+      return {};
+    }
+    storage_base = storage->data();
     base_host_ptr = storage_base + pool.base_offset_bytes;
     staging_bounded = PoolStorageStagingBounded(pool.storage_index);
     if (staging_bounded) {
@@ -3488,7 +3506,18 @@ KVCacheManagerBase::GetBlockChunks(size_t layer_idx, size_t shard_idx,
       }
       host_layer_idx = *slot;
     }
-    base_host_ptr = GetHostPointer(host_layer_idx, shard_idx);
+    const absl::StatusOr<absl::Span<uint8_t>> host_buffer =
+        GetHostBuffer(host_layer_idx, shard_idx);
+    if (host_buffer.ok()) {
+      base_host_ptr = host_buffer->data();
+    } else if (!absl::IsFailedPrecondition(host_buffer.status())) {
+      LOG(ERROR) << "No block chunks for layer " << layer_idx << " host layer "
+                 << host_layer_idx << ": " << host_buffer.status();
+      return {};
+    }
+    // A missing host buffer keeps base_host_ptr and the chunk ptrs null (R5);
+    // only the Peregrine read path rejects them, and ValidateChunks accepts
+    // them when the span is empty.
   }
   // Host base of `block_id`: identity on full mirrors, leased slot otherwise.
   // `host_block` is the (possibly plan-remapped) host block id for full
@@ -3569,10 +3598,22 @@ uint8_t* KVCacheManagerBase::GetBlockHostPointer(size_t layer_idx,
       return nullptr;
     }
     const PoolSpec& pool = pools_[layer_idx];
-    uint8_t* storage_base = GetHostPointer(pool.storage_index, shard_idx);
-    if (storage_base == nullptr) {
+    if (pool.storage_index >= layers_.size()) {
+      // Bounded staging: the storage has no host layer.
       return nullptr;
     }
+    const absl::StatusOr<absl::Span<uint8_t>> storage =
+        GetHostBuffer(pool.storage_index, shard_idx);
+    if (absl::IsFailedPrecondition(storage.status())) {
+      // The storage has no host buffer.
+      return nullptr;
+    }
+    if (!storage.ok()) {
+      LOG(ERROR) << "No host pointer for pool " << layer_idx << " block "
+                 << block_id << ": " << storage.status();
+      return nullptr;
+    }
+    uint8_t* storage_base = storage->data();
     if (PoolStorageStagingBounded(pool.storage_index)) {
       // Plan-less per-block addressing has no meaning on a bounded storage
       // (host bytes exist only under a transfer's lease).
@@ -3727,32 +3768,25 @@ bool KVCacheManagerBase::InitializeSingleSecondaryBackend(
                << "): declares no parallelism axis";
   }
   BackendConfig resolved = config;
+  resolved.type = canonical_name;
   ApplyParallelismToProperties(config.parallelism, &resolved);
-  absl::StatusOr<backends::storage::PosixBackendOptions> options =
-      backends::storage::PosixBackendOptions::FromProperties(
-          resolved.properties);
-  if (!options.ok()) {
+  absl::StatusOr<std::shared_ptr<backends::KVBackend>> backend_or =
+      KVBackendFactory::Instance().CreateBackend(resolved);
+  if (!backend_or.ok()) {
+    if (absl::IsNotFound(backend_or.status())) {
+      LOG(FATAL) << "[Worker] unsupported secondary backend type '"
+                 << config.type << "' (received topology: " << received << ")";
+    }
     LOG(FATAL) << "[Worker] invalid " << config.type
                << " backend config (received topology: " << received
-               << "): " << options.status().message();
-  }
-  std::shared_ptr<backends::KVBackend> backend;
-  if (canonical_name == backends::storage::kPosixBackendName) {
-    backend = std::make_shared<backends::storage::PosixKVBackend>(
-        canonical_name, resolved.properties);
-  } else {
-    LOG(FATAL) << "[Worker] unsupported secondary backend type '" << config.type
-               << "' (received topology: " << received << ")";
+               << "): " << backend_or.status().message();
   }
   {
     absl::MutexLock lock(backends_mu_);
-    backends_[canonical_name] = std::move(backend);
+    backends_[canonical_name] = *std::move(backend_or);
   }
   LOG(INFO) << "[Worker] Initialized secondary backend " << canonical_name
-            << " with topology " << received << "; shard directory "
-            << options->root_dir << "/"
-            << backends::storage::SanitizeModelName(options->model_name) << "/"
-            << backends::storage::FormatTopologyDir(config.parallelism) << "/";
+            << " with topology " << received;
   return true;
 }
 
@@ -3958,28 +3992,55 @@ std::vector<backends::HostBufferDescriptor>
 KVCacheManagerBase::ResolveBlockSlices(int staging_block_id) const {
   std::vector<backends::HostBufferDescriptor> slices;
   slices.reserve(num_layers_ * num_shards_);
+  const auto log_missing = [&](size_t l, size_t s, absl::string_view suffix) {
+    LOG(ERROR) << "No host bytes for staging_block_id " << staging_block_id
+               << " in layer " << l << ", shard " << s << suffix;
+    return std::vector<backends::HostBufferDescriptor>{};
+  };
 
   // Deterministic Canonical Layer-Major Serialization Layout:
   for (size_t l = 0; l < num_layers_; ++l) {
     size_t slice_bytes = block_bytes(l);
     for (size_t s = 0; s < num_shards_; ++s) {
-      uint8_t* ptr = const_cast<KVCacheManagerBase*>(this)->GetBlockHostPointer(
-          l, s, staging_block_id);
-      // Explicit pools are bounded by GetBlockHostPointer; check buffer bounds
-      // for implicit pool.
-      if (ptr == nullptr ||
-          (!explicit_pools_ &&
-           (static_cast<size_t>(staging_block_id) + 1) * slice_bytes >
-               const_cast<KVCacheManagerBase*>(this)->GetHostSize(l, s))) {
-        LOG(ERROR) << "No host bytes for staging_block_id " << staging_block_id
-                   << " in layer " << l << ", shard " << s;
-        return {};
+      uint8_t* ptr = nullptr;
+      if (explicit_pools_) {
+        ptr = const_cast<KVCacheManagerBase*>(this)->GetBlockHostPointer(
+            l, s, staging_block_id);
+        if (ptr == nullptr) return log_missing(l, s, "");
+      } else if (staging_block_id < 0 || layers_.size() < num_layers_) {
+        return log_missing(l, s, "");
+      } else {
+        const absl::StatusOr<absl::Span<const uint8_t>> host_buffer =
+            GetHostBuffer(l, s);
+        if (!host_buffer.ok()) {
+          return log_missing(l, s, absl::StrCat(": ", host_buffer.status()));
+        }
+        const size_t block = static_cast<size_t>(staging_block_id);
+        if (host_buffer->data() == nullptr ||
+            slice_bytes > host_buffer->size() ||
+            (slice_bytes > 0 &&
+             block > (host_buffer->size() - slice_bytes) / slice_bytes)) {
+          return log_missing(l, s,
+                             absl::StrCat(": host buffer has ",
+                                          host_buffer->size(), " bytes"));
+        }
+        // Recall scatter-reads write into manager-owned staging memory.
+        ptr = const_cast<uint8_t*>(host_buffer->data()) + block * slice_bytes;
       }
+      const size_t storage_layer_idx =
+          (explicit_pools_ && l < pools_.size()) ? pools_[l].storage_index : l;
+      const absl::StatusOr<absl::Span<const uint8_t>> base_buf =
+          GetHostBuffer(storage_layer_idx, s);
+      const uint8_t* base_ptr = base_buf.ok() ? base_buf->data() : nullptr;
+      const int base_fd = GetHostFd(storage_layer_idx, s);
+      const int64_t base_fd_offset = GetHostFdOffset(storage_layer_idx, s);
       backends::HostBufferDescriptor desc;
       desc.ptr = ptr;
       desc.size = slice_bytes;
-      desc.fd = -1;
-      desc.offset = 0;
+      desc.fd = base_fd;
+      desc.offset = (base_fd >= 0 && base_ptr != nullptr)
+                        ? (base_fd_offset + (ptr - base_ptr))
+                        : 0;
       slices.push_back(desc);
     }
   }

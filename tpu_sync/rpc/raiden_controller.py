@@ -15,6 +15,7 @@
 """High-level RaidenController orchestrating JobEntities and ReshardPlanner."""
 
 import asyncio
+import dataclasses
 import os
 import random
 import threading
@@ -62,6 +63,7 @@ WeightSyncWorkerRpcClient = job_entity.WeightSyncWorkerRpcClient
 WorkerRpcClient = job_entity.WorkerRpcClient
 
 ReshardPlanner = reshard_planner.ReshardPlanner
+pair_host_endpoints = reshard_planner.pair_host_endpoints
 _get_global_indices = reshard_planner.get_global_indices
 generate_strided_copy_chunks = reshard_planner.generate_strided_copy_chunks
 generate_strided_copy_chunks_tile_aware = (
@@ -75,6 +77,24 @@ RaidenControllerClientFacade = (
     controller_rpc_service.RaidenControllerClientFacade
 )
 RaidenControllerServer = controller_rpc_service.RaidenControllerServer
+
+
+@dataclasses.dataclass(frozen=True)
+class _HostRecord:
+  """Immutable host registration snapshot for metadata emission.
+
+  Attributes:
+    endpoints: Normalized control-plane endpoints in registration order.
+    shards: Normalized shard identifiers in registration order.
+  """
+
+  endpoints: tuple[str, ...]
+  shards: tuple[str, ...]
+
+  @property
+  def control_address(self) -> str:
+    """Returns endpoints formatted as HostEndpointsProto.control_address."""
+    return ",".join(self.endpoints)
 
 
 class _EntityBroadcastDispatcher:
@@ -183,6 +203,13 @@ class RaidenController:
     )
     self._registered_variables: dict[RaidenId, list[Any]] = {}
     self._registered_control_plane_endpoints: dict[RaidenId, list[str]] = {}
+    self._registered_peregrine_endpoints: dict[RaidenId, list[str]] = {}
+    # Explicit per-unit registration snapshots for GetMetadataResponse.hosts;
+    # guarded by self._lock.
+    self._registration_records: dict[RaidenId, _HostRecord] = {}
+    # Units already warned about unpaired/missing control endpoints; guarded by
+    # self._lock.
+    self._warned_unpaired_units: set[RaidenId] = set()
     self._planner = ReshardPlanner()
 
   @property
@@ -426,6 +453,7 @@ class RaidenController:
       transfer_rank: Optional[int] = None,
       variables: Optional[Sequence[Any]] = None,
       mesh_axes: Optional[Sequence[str]] = None,
+      peregrine_endpoints: Sequence[str] = (),
   ) -> None:
     """Registers physical worker shard Data addresses and metadata on `unit`'s JobEntity."""
     has_metadata = (
@@ -514,10 +542,14 @@ class RaidenController:
     )
     new_transfer_rank = transfer_rank if has_reshard_metadata else None
     new_variables = list(variables) if variables is not None else None
+    new_peregrine_endpoints = list(peregrine_endpoints)
 
     with self._lock:
       old_shards = self._registered_shards.get(unit)
       old_endpoints = self._registered_control_plane_endpoints.get(unit, [])
+      old_peregrine_endpoints = self._registered_peregrine_endpoints.get(
+          unit, []
+      )
       is_topology_identical = (
           old_shards is not None
           and len(old_shards) == len(normalized_shards)
@@ -539,6 +571,7 @@ class RaidenController:
           is_topology_identical
           and old_shards == normalized_shards
           and old_endpoints == endpoints
+          and old_peregrine_endpoints == new_peregrine_endpoints
       )
 
       if is_idempotent:
@@ -547,6 +580,10 @@ class RaidenController:
           ent.register_host_endpoint(
               addr, job_replica_id=getattr(unit, "job_replica_id", "")
           )
+        self._registration_records[unit] = _HostRecord(
+            endpoints=tuple(endpoints),
+            shards=tuple(normalized_shards),
+        )
         return
 
       if unit in self._registered_shards:
@@ -575,10 +612,16 @@ class RaidenController:
           transfer_rank=new_transfer_rank,
           variables=new_variables,
           unit=unit,
+          peregrine_endpoints=new_peregrine_endpoints,
       )
 
       self._registered_shards[unit] = normalized_shards
       self._registered_control_plane_endpoints[unit] = endpoints
+      self._registered_peregrine_endpoints[unit] = new_peregrine_endpoints
+      self._registration_records[unit] = _HostRecord(
+          endpoints=tuple(endpoints),
+          shards=tuple(normalized_shards),
+      )
       for registry in (
           self._registered_mesh_shapes,
           self._registered_mesh_axes,
@@ -637,7 +680,7 @@ class RaidenController:
         self._plan_cache.pop(k, None)
 
   def clear_plan_cache(self) -> None:
-    """Clears all cached transfer schedules."""
+    """Clears all cached transfer schedules, including remote peer endpoints."""
     with self._lock:
       self._plan_cache.clear()
 
@@ -814,12 +857,44 @@ class RaidenController:
         req_id=req_id,
         uuid=uuid,
         pipeline_target_stages=self.broadcast_pipeline_stages,
+        warned_units=self._warned_unpaired_units,
     )
     common.record_histogram(
         "weight_sync_schedule_generation_time_ms",
         (time.perf_counter() - t_start) * 1000.0,
     )
     return schedule
+
+  def _valid_registration_record_locked(
+      self, unit: RaidenId
+  ) -> Optional[_HostRecord]:
+    """Returns `unit`'s registration record if still current; else None.
+
+    Requires `self._lock` to be held by the caller. Returns None for any stale
+    snapshot whose shards or control endpoints were overwritten by attach_host
+    or a shared-replica registration.
+
+    Args:
+      unit: Work unit identifier to validate.
+
+    Returns:
+      The matching _HostRecord if current, or None if missing or stale.
+    """
+    rec = self._registration_records.get(unit)
+    if rec is None:
+      return None
+    if (
+        unit not in self._registered_shards
+        or unit not in self._registered_control_plane_endpoints
+    ):
+      return None
+    if (
+        tuple(self._registered_shards[unit]) != rec.shards
+        or tuple(self._registered_control_plane_endpoints[unit])
+        != rec.endpoints
+    ):
+      return None
+    return rec
 
   def _metadata_proto_locked(self, unit: RaidenId) -> Any:
     """Builds an owned registration proto while `_lock` is held."""
@@ -842,6 +917,9 @@ class RaidenController:
     reg_req.mesh_axes.extend(self._registered_mesh_axes.get(unit, ()))
     reg_req.layout.extend(self._registered_layouts.get(unit, ()))
     reg_req.global_shape.extend(self._registered_global_shapes.get(unit, ()))
+    reg_req.peregrine_endpoints.extend(
+        self._registered_peregrine_endpoints.get(unit, ())
+    )
     for pool in self._registered_pool_manifests.get(unit, ()):
       reg_req.pools.add().CopyFrom(pool)
     if unit in self._registered_variables:
@@ -849,6 +927,11 @@ class RaidenController:
         reg_req.variables.add().CopyFrom(
             _coerce_variable_proto(var, raiden_service_pb2)
         )
+    rec = self._valid_registration_record_locked(unit)
+    if rec is not None:
+      host_proto = reg_req.hosts.add()
+      host_proto.control_address = ",".join(rec.endpoints)
+      host_proto.shards.extend(rec.shards)
     return reg_req
 
   def get_all_metadata(self) -> list[Any]:
@@ -1007,6 +1090,8 @@ class RaidenController:
       dst_block_counts: Optional[Sequence[int]] = None,
       skip_tiling: Optional[dict[int, bool]] = None,
       group_size: int = 1,
+      # True freezes remote receivers' peer_control_endpoints across listener
+      # port re-registrations; pass False or call clear_plan_cache() to refresh.
       use_cached_plan: bool = True,
       expected_layer_chunk_counts: Optional[dict[int, int]] = None,
       host_tiling_mode: int = raiden_service_pb2.HOST_TILING_MODE_UNSPECIFIED,
@@ -1098,6 +1183,18 @@ class RaidenController:
 
       rpc_addresses = self.get_entity_rpc_addresses()
       data_addresses = {unit: self._resolve_shards(unit) for unit in dst_units}
+      peer_control_endpoints: dict[str, str] = {}
+      with self._lock:
+        for unit in dst_units:
+          rec = self._valid_registration_record_locked(unit)
+          peer_control_endpoints.update(
+              pair_host_endpoints(
+                  unit,
+                  [rec] if rec is not None else (),
+                  warned_units=self._warned_unpaired_units,
+              )
+          )
+      peer_control_endpoints_key = tuple(sorted(peer_control_endpoints.items()))
 
       plan = TransferPlan(
           src_units=[selected_src],
@@ -1106,9 +1203,12 @@ class RaidenController:
           shard_push_schedules={},
           worker_rpc_addresses=rpc_addresses,
           worker_data_addresses=data_addresses,
+          peer_control_endpoints=peer_control_endpoints,
+          peer_control_endpoints_key=peer_control_endpoints_key,
           uuid=uuid,
           dst_mem_type=dst_mem_type,
           use_block_chunks=False,
+          is_sender=True,
           skip_d2h=skip_d2h,
       )
       with self._lock:
@@ -1297,6 +1397,37 @@ class RaidenController:
           rpc_addresses = dict(cached_schedule.rpc_addresses)
           rpc_addresses.update(self.get_entity_rpc_addresses())
           data_addresses = cached_schedule.data_addresses
+          # `use_cached_plan=True` freezes remote receivers'
+          # `peer_control_endpoints` alongside `rpc_addresses`/`data_addresses`;
+          # a remote receiver that re-registers on a new listener port requires
+          # `use_cached_plan=False` or `clear_plan_cache()`.
+          if not dst_controller_address:
+            with self._lock:
+              peer_control_endpoints = dict(
+                  cached_schedule.peer_control_endpoints
+              )
+              for unit in dst_units:
+                if (
+                    unit in self._registered_shards
+                    or unit in self._registration_records
+                ):
+                  for shard_key in set(data_addresses.get(unit, ())) | set(
+                      self._registered_shards.get(unit, ())
+                  ):
+                    peer_control_endpoints.pop(shard_key, None)
+                  rec = self._valid_registration_record_locked(unit)
+                  peer_control_endpoints.update(
+                      pair_host_endpoints(
+                          unit,
+                          [rec] if rec is not None else (),
+                          warned_units=self._warned_unpaired_units,
+                      )
+                  )
+          else:
+            peer_control_endpoints = cached_schedule.peer_control_endpoints
+          peer_control_endpoints_key = tuple(
+              sorted(peer_control_endpoints.items())
+          )
           dst_unit_counts = cached_schedule.dst_unit_counts
           endpoint_to_shards: dict[Any, set[int]] = {}
           for u in (*src_units, *dst_units):
@@ -1457,6 +1588,8 @@ class RaidenController:
               shard_push_schedules=all_push_schedules,
               worker_rpc_addresses=rpc_addresses,
               worker_data_addresses=data_addresses,
+              peer_control_endpoints=peer_control_endpoints,
+              peer_control_endpoints_key=peer_control_endpoints_key,
               uuid=uuid,
               dst_mem_type=dst_mem_type,
               use_block_chunks=use_block_chunks,

@@ -40,6 +40,32 @@ cc_library(
 )
 
 cc_library(
+    name = "weight_version",
+    srcs = ["weight_version.cc"],
+    hdrs = ["weight_version.h"],
+    deps = [
+        "//tpu_sync/rpc:weight_transfer_common_cc_proto",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+    ],
+)
+
+cc_test(
+    name = "weight_version_test",
+    srcs = ["weight_version_test.cc"],
+    tags = ["no_oss"],
+    deps = [
+        ":weight_version",
+        "//tpu_sync/rpc:weight_transfer_common_cc_proto",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/strings",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_library(
     name = "weight_synchronizer_base",
     srcs = [
         "weight_synchronizer_base.cc",
@@ -57,8 +83,10 @@ cc_library(
     visibility = ["//visibility:public"],
     deps = [
         ":tiling_utils",
+        ":weight_version",
         "//tpu_sync/common:trace",
         "//tpu_sync/common/control_pipe",
+        "//tpu_sync/common/control_pipe:grpc_control_pipe",
         "//tpu_sync/core:host_memory_allocator",
         "//tpu_sync/core:numa_thread_pool",
         "//tpu_sync/core:raiden_manager_base",
@@ -68,10 +96,12 @@ cc_library(
         "//tpu_sync/core:tpu_utils",
         "//tpu_sync/core:xla_raw_transfer_headers",
         "//tpu_sync/rpc:raiden_service_cc_proto",
+        "//tpu_sync/rpc:weight_transfer_worker_service_cc_proto",
         "//tpu_sync/telemetry:metrics_api",
         "//tpu_sync/telemetry:metrics_backend",
         "//tpu_sync/transport:block_transport_delegate",
         "//tpu_sync/transport:buffer_push_task",
+        "@com_github_grpc_grpc//:grpc++",
         "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/base:nullability",
         "@com_google_absl//absl/cleanup",
@@ -154,15 +184,24 @@ cc_test(
     tags = ["no_oss"],
     deps = [
         ":weight_synchronizer_base",
+        ":weight_version",
         "//tpu_sync/common/control_pipe",
         "//tpu_sync/common/control_pipe:control_pipe_types",
         "//tpu_sync/common/control_pipe:grpc_control_pipe",
         "//tpu_sync/rpc:raiden_service_cc_proto",
+        "//tpu_sync/rpc:weight_transfer_worker_service_cc_proto",
         "@com_github_grpc_grpc//:grpc++",
+        "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/flags:flag",
+        "@com_google_absl//absl/flags:reflection",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:status_matchers",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/synchronization",
         "@com_google_absl//absl/time",
+        "@com_google_absl//absl/types:span",
         "@com_google_googletest//:gtest",
         "@com_google_googletest//:gtest_main",
         "@peregrine//peregrine/src/api/v1:psp",

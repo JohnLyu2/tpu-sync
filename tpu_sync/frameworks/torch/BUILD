@@ -69,8 +69,10 @@ cc_library(
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/synchronization",
+        "@com_google_absl//absl/types:span",
         "@peregrine//peregrine/src/api/v1:rate_limiter",
         "@torch_tpu//shims/torch:aten_headers",
+        "@xla//xla:future",
         "//tpu_sync/core:raiden_transfer_endpoint",
         "//tpu_sync/core:raw_transfer_core",
         "//tpu_sync/rpc:raiden_service_cc_proto",
@@ -205,6 +207,7 @@ cc_library(
         "//tpu_sync/core/controller:worker_service_server",
         "//tpu_sync/kv_cache:kv_cache_listener",
         "//tpu_sync/transport:block_transport",
+        "//tpu_sync/transport:peer_endpoint",
     ],
 )
 
@@ -236,14 +239,19 @@ nanobind_extension(
         "//tpu_sync/kv_cache/backends:backend",
         "//tpu_sync/kv_cache/reshard:reshard_client",
         "//tpu_sync/rpc:raiden_service_cc_proto",
+        "//tpu_sync/solutions/mooncake:mooncake_provider",
+        "//tpu_sync/solutions/mooncake/torch:mooncake_provider_bindings",
         "//tpu_sync/telemetry/python:telemetry_binding",
+        "//tpu_sync/transport:peer_endpoint",
         "//tpu_sync/weight_sync:weight_synchronizer_base",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/types:span",
         "@nanobind",
         "@torch_tpu//shims/torch:aten_headers",
+        "@xla//xla:future",
         "@xla//xla/pjrt:status_casters",
     ],
 )
@@ -266,10 +274,13 @@ nanobind_extension(
         "//tpu_sync/kv_cache:kv_cache_manager_with_transfer",
         "//tpu_sync/rpc:raiden_service_cc_proto",
         "//tpu_sync/transport:block_transport",
+        "//tpu_sync/transport:peer_endpoint",
         "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/types:span",
         "@nanobind",
     ],
 )
@@ -445,6 +456,7 @@ cc_library(
         "//tpu_sync/core/controller:worker_service_server",
         "//tpu_sync/kv_cache:kv_cache_listener",
         "//tpu_sync/transport:block_transport",
+        "//tpu_sync/transport:peer_endpoint",
     ],
 )
 
@@ -470,9 +482,11 @@ cc_library(
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/synchronization",
+        "@com_google_absl//absl/types:span",
         "@peregrine//peregrine/src/api/v1:rate_limiter",
         "@torch_tpu//shims/torch:aten_headers",
         "@torch_tpu//shims/torch:torch_headers",
+        "@xla//xla:future",
         "//tpu_sync/core:raiden_transfer_endpoint",
         "//tpu_sync/core:raw_transfer_core",
         "//tpu_sync/rpc:raiden_service_cc_proto",
@@ -519,6 +533,7 @@ cc_library(
         "@com_google_absl//absl/types:span",
         "@peregrine//peregrine/src/api/v1:rate_limiter",
         "@torch_tpu//csrc/api:tensor_buffer",
+        "@xla//xla:future",
     ],
 )
 
@@ -595,6 +610,28 @@ cc_test(
         "@xla//xla/tsl/platform:statusor",
         "@xla//xla/tsl/platform:test",
         "@xla//xla/tsl/platform:test_main",
+    ],
+)
+
+cc_test(
+    name = "weight_synchronizer_core_test",
+    srcs = ["weight_synchronizer_core_test.cc"],
+    copts = [
+        "-std=c++20",
+        "-fexceptions",
+    ] + _X86_MARCH_COPTS,
+    features = ["-use_header_modules"],
+    deps = [
+        ":weight_synchronizer_torch_mock",
+        "@com_google_absl//absl/flags:flag",
+        "@com_google_absl//absl/flags:reflection",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_googletest//:gtest_main",
+        "@torch_tpu//shims/torch",
+        "@torch_tpu//shims/torch:torch_headers",
+        "@xla//xla/tsl/platform:statusor",
     ],
 )
 

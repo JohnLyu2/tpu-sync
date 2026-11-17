@@ -12,7 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <optional>
 #include <string>
@@ -24,6 +27,7 @@
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
+#include "absl/types/span.h"
 #include <nanobind/nanobind.h>
 #include <nanobind/ndarray.h>
 #include <nanobind/operators.h>  // IWYU pragma: keep
@@ -35,6 +39,7 @@
 #include <nanobind/stl/tuple.h>  // IWYU pragma: keep
 #include <nanobind/stl/unique_ptr.h>  // IWYU pragma: keep
 #include <nanobind/stl/vector.h>  // IWYU pragma: keep
+#include "xla/future.h"
 #include "xla/pjrt/status_casters.h"
 #include "tpu_sync/core/raiden_future.h"
 #include "tpu_sync/core/raw_transfer_core.h"
@@ -233,23 +238,24 @@ NB_MODULE(_tpu_raiden_jax, m) {
       .def("local_port", &tpu_raiden::kv_cache::jax::KVCacheManager::local_port)
       .def("get_raiden_worker_port",
            &tpu_raiden::kv_cache::jax::KVCacheManager::GetRaidenWorkerPort)
-      .def("get_host_pointer",
-           static_cast<const uint8_t* (
-               tpu_raiden::kv_cache::jax::KVCacheManager::*)(size_t, size_t)
-                           const>(
-               &tpu_raiden::kv_cache::jax::KVCacheManager::GetHostPointer),
-           nb::arg("layer_idx"), nb::arg("shard_idx"))
       .def(
           "read_host_memory",
-          [](tpu_raiden::kv_cache::jax::KVCacheManager& self, size_t layer_idx,
-             size_t shard_idx, size_t num_floats) -> nb::list {
-            const uint8_t* ptr = self.GetHostPointer(layer_idx, shard_idx);
+          [](const tpu_raiden::kv_cache::jax::KVCacheManager& self,
+             size_t layer_idx, size_t shard_idx,
+             size_t num_floats) -> nb::list {
+            absl::StatusOr<absl::Span<const uint8_t>> host_buffer =
+                self.GetHostBuffer(layer_idx, shard_idx);
             nb::list lst;
-            if (ptr) {
-              const float* fptr = reinterpret_cast<const float*>(ptr);
-              for (size_t i = 0; i < num_floats; ++i) {
-                lst.append(fptr[i]);
-              }
+            // Python contract: any unavailable host buffer (bad index or no
+            // buffer) is returned as an empty list, never raised.
+            if (!host_buffer.ok()) return lst;
+            const size_t count =
+                std::min(num_floats, host_buffer->size() / sizeof(float));
+            const uint8_t* ptr = host_buffer->data();
+            for (size_t i = 0; i < count; ++i) {
+              float val = 0.0f;
+              std::memcpy(&val, ptr + i * sizeof(float), sizeof(float));
+              lst.append(val);
             }
             return lst;
           },
@@ -276,6 +282,7 @@ NB_MODULE(_tpu_raiden_jax, m) {
                nb::dict d;
                d["endpoint"] = ep.endpoint;
                d["shards"] = ep.shards;
+               d["peregrine_endpoint"] = ep.peregrine_endpoint;
                py_eps.append(d);
              }
              return py_eps;
@@ -473,17 +480,16 @@ NB_MODULE(_tpu_raiden_jax, m) {
       .def(
           "get_host_buffer",
           [](WeightSynchronizer& self, size_t layer_idx, size_t shard_idx) {
-            const uint8_t* ptr = self.GetHostBufferPtr(layer_idx, shard_idx);
-            if (!ptr) {
-              throw std::runtime_error("Invalid layer or shard index");
+            xla::Future<absl::Span<uint8_t>> future =
+                self.GetHostBufferWithLocalIndex(layer_idx, shard_idx);
+            absl::Span<uint8_t> host_buffer;
+            {
+              nb::gil_scoped_release release;
+              host_buffer = xla::ValueOrThrow(std::move(future).Await());
             }
-            size_t size = self.GetHostBufferSize(layer_idx, shard_idx);
-            if (size == 0) {
-              size = self.slice_byte_size() + 256 * 1024;
-            }
-            size_t shape[1] = {size};
+            size_t shape[1] = {host_buffer.size()};
             return nb::ndarray<uint8_t, nb::numpy, nb::c_contig>(
-                const_cast<uint8_t*>(ptr), 1, shape, nb::find(&self));
+                host_buffer.data(), 1, shape, nb::find(&self));
           },
           nb::arg("layer_idx") = 0, nb::arg("shard_idx") = 0)
       .def_prop_ro("local_port", &WeightSynchronizer::local_port)

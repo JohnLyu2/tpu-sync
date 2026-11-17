@@ -36,10 +36,12 @@
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include "absl/base/log_severity.h"
 #include "absl/base/thread_annotations.h"
 #include "absl/cleanup/cleanup.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/log/log.h"
+#include "absl/log/scoped_mock_log.h"
 #include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
@@ -65,6 +67,7 @@
 #include "tpu_sync/telemetry/metrics_backend.h"
 #include "tpu_sync/telemetry/mock_metrics_backend.h"
 #include "tpu_sync/transport/block_transport.h"
+#include "tpu_sync/transport/peer_endpoint.h"
 #include "tpu_sync/transport/transfer_session.h"
 
 namespace tpu_raiden {
@@ -73,19 +76,25 @@ namespace {
 
 using ::absl_testing::IsOkAndHolds;
 using ::absl_testing::StatusIs;
+using ::testing::_;
+using ::testing::AllOf;
 using ::testing::HasSubstr;
 
 class TestKVCacheManager : public KVCacheManagerBase {
  public:
   TestKVCacheManager(size_t num_layers, size_t num_shards,
-                     size_t slice_byte_size, int host_blocks = 0)
+                     size_t slice_byte_size, int host_blocks = 0,
+                     std::optional<int> num_staging_layers = std::nullopt)
       : KVCacheManagerBase(
             num_layers, num_shards, slice_byte_size,
             /*local_port=*/std::nullopt,
-            host_blocks > 0 ? std::make_optional(host_blocks) : std::nullopt) {
+            host_blocks > 0 ? std::make_optional(host_blocks) : std::nullopt,
+            /*parallelism=*/1, /*host_allocator=*/nullptr,
+            /*bind_ip=*/std::nullopt, num_staging_layers) {
     buffer_holds_.resize(num_layers);
     for (size_t l = 0; l < num_layers; ++l) {
       buffer_holds_[l].holds.resize(num_shards);
+      if (l >= layers_.size()) continue;
       for (size_t sh = 0; sh < num_shards; ++sh) {
         layers_[l].shards[sh].device_size = host_blocks > 0
                                                 ? host_blocks * slice_byte_size
@@ -223,7 +232,9 @@ TEST(KVCacheManagerTest, GetPoolBlockRefPointerMath) {
       DensePool("kind_b", 0, 256, 64, 4),
   }));
 
-  uint8_t* base = manager.GetHostPointer(/*layer_idx=*/0, /*shard_idx=*/0);
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> host,
+                       manager.GetHostBuffer(/*layer_idx=*/0, /*shard_idx=*/0));
+  uint8_t* base = host.data();
 
   TF_ASSERT_OK_AND_ASSIGN(
       auto ref,
@@ -256,8 +267,9 @@ TEST(KVCacheManagerTest, GetPoolBlockRefPointerMath) {
 TEST(KVCacheManagerTest, RegisterPoolsGrowsDeviceBackedHostMirror) {
   TestKVCacheManager manager(/*num_layers=*/1, /*num_shards=*/1,
                              /*slice_byte_size=*/64, /*host_blocks=*/1);
-  uint8_t* original = manager.GetHostPointer(/*layer_idx=*/0, /*shard_idx=*/0);
-  ASSERT_NE(original, nullptr);
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> original_buffer,
+                       manager.GetHostBuffer(/*layer_idx=*/0, /*shard_idx=*/0));
+  uint8_t* original = original_buffer.data();
   for (size_t i = 0; i < 64; ++i) {
     original[i] = static_cast<uint8_t>(i);
   }
@@ -266,10 +278,11 @@ TEST(KVCacheManagerTest, RegisterPoolsGrowsDeviceBackedHostMirror) {
                                       /*physical_size=*/256,
                                       /*major_dim_size=*/1);
   ABSL_ASSERT_OK(manager.RegisterPools({DensePool("kind_a", 0, 0, 64, 4)}));
-  EXPECT_GE(manager.GetHostSize(/*layer_idx=*/0, /*shard_idx=*/0), 256);
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> grown_buffer,
+                       manager.GetHostBuffer(/*layer_idx=*/0, /*shard_idx=*/0));
+  EXPECT_GE(grown_buffer.size(), 256);
 
-  uint8_t* grown = manager.GetHostPointer(/*layer_idx=*/0, /*shard_idx=*/0);
-  ASSERT_NE(grown, nullptr);
+  uint8_t* grown = grown_buffer.data();
   for (size_t i = 0; i < 64; ++i) {
     EXPECT_EQ(grown[i], static_cast<uint8_t>(i));
   }
@@ -338,9 +351,9 @@ TEST(KVCacheManagerTest, ExplicitPoolAddressingUsesPoolBaseAndStride) {
                 /*num_blocks=*/4),
   }));
 
-  uint8_t* storage_base =
-      manager.GetHostPointer(/*layer_idx=*/1, /*shard_idx=*/0);
-  ASSERT_NE(storage_base, nullptr);
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> storage_buffer,
+                       manager.GetHostBuffer(/*layer_idx=*/1, /*shard_idx=*/0));
+  uint8_t* storage_base = storage_buffer.data();
   EXPECT_EQ(manager.GetBlockHostPointer(/*pool_idx=*/0, /*shard_idx=*/0,
                                         /*block_id=*/2),
             storage_base + 128 + 2 * 64);
@@ -396,20 +409,22 @@ TEST(KVCacheManagerTest,
       /*layer_idx=*/0));
   EXPECT_EQ(std::memcmp(dst_ref.ptr, pattern.data(), pattern.size()), 0);
 
-  const uint8_t* receiver_storage0 =
-      receiver.GetHostPointer(/*layer_idx=*/0, /*shard_idx=*/0);
-  ASSERT_NE(receiver_storage0, nullptr);
+  TF_ASSERT_OK_AND_ASSIGN(
+      absl::Span<const uint8_t> receiver_storage0_buffer,
+      receiver.GetHostBuffer(/*layer_idx=*/0, /*shard_idx=*/0));
+  const uint8_t* receiver_storage0 = receiver_storage0_buffer.data();
   EXPECT_TRUE(std::all_of(receiver_storage0, receiver_storage0 + 8 * 64,
                           [](uint8_t value) { return value == 0; }));
 
   // Block 2 is outside the pool but still falls inside storage 1. It must not
   // expose or overwrite the neighboring storage bytes.
-  uint8_t* sender_storage1 =
-      sender.GetHostPointer(/*layer_idx=*/1, /*shard_idx=*/0);
-  uint8_t* receiver_storage1 =
-      receiver.GetHostPointer(/*layer_idx=*/1, /*shard_idx=*/0);
-  ASSERT_NE(sender_storage1, nullptr);
-  ASSERT_NE(receiver_storage1, nullptr);
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> sender_storage1_buffer,
+                       sender.GetHostBuffer(/*layer_idx=*/1, /*shard_idx=*/0));
+  TF_ASSERT_OK_AND_ASSIGN(
+      absl::Span<uint8_t> receiver_storage1_buffer,
+      receiver.GetHostBuffer(/*layer_idx=*/1, /*shard_idx=*/0));
+  uint8_t* sender_storage1 = sender_storage1_buffer.data();
+  uint8_t* receiver_storage1 = receiver_storage1_buffer.data();
   std::memset(sender_storage1 + 64 + 2 * 128, 0xD4, 128);
   auto rejected = sender.H2hWriteDirect(
       absl::StrCat(receiver.local_ip(), ":", *receiver_port),
@@ -436,10 +451,13 @@ TEST(KVCacheManagerTest,
   ABSL_ASSERT_OK(sender.RegisterPools(pools));
   ABSL_ASSERT_OK(receiver.RegisterPools(pools));
 
-  uint8_t* src = sender.GetHostPointer(/*layer_idx=*/0, /*shard_idx=*/0);
-  uint8_t* dst = receiver.GetHostPointer(/*layer_idx=*/0, /*shard_idx=*/0);
-  ASSERT_NE(src, nullptr);
-  ASSERT_NE(dst, nullptr);
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> src_buffer,
+                       sender.GetHostBuffer(/*layer_idx=*/0, /*shard_idx=*/0));
+  TF_ASSERT_OK_AND_ASSIGN(
+      absl::Span<uint8_t> dst_buffer,
+      receiver.GetHostBuffer(/*layer_idx=*/0, /*shard_idx=*/0));
+  uint8_t* src = src_buffer.data();
+  uint8_t* dst = dst_buffer.data();
   std::memset(src, 0xA5, 256);
   std::memset(dst, 0xEE, 256);
   std::memset(src + 32, 0x11, 32);
@@ -452,9 +470,9 @@ TEST(KVCacheManagerTest,
                                              /*block_id=*/1));
   EXPECT_EQ(last_ref.ptr, src + 160);
   TF_ASSERT_OK_AND_ASSIGN(
-      const absl::Span<const char> pool_span,
+      const absl::Span<const uint8_t> pool_span,
       sender.GetBlockArrayHostSpan(/*block_array_idx=*/0, /*shard_idx=*/0));
-  EXPECT_EQ(pool_span.data(), reinterpret_cast<const char*>(src + 32));
+  EXPECT_EQ(pool_span.data(), src + 32);
   EXPECT_EQ(pool_span.size(), 224);
 
   const std::optional<int> receiver_port = receiver.local_port();
@@ -611,9 +629,412 @@ TEST(KVCacheManagerTest, ImplicitPoolsMirrorStorages) {
   TF_ASSERT_OK_AND_ASSIGN(
       auto ref, manager.GetPoolBlockRef(/*pool_idx=*/1, /*shard_idx=*/0,
                                         /*block_id=*/1));
-  EXPECT_EQ(ref.ptr, manager.GetHostPointer(/*layer_idx=*/1,
-                                            /*shard_idx=*/0) +
-                         128);
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> layer1_buffer,
+                       manager.GetHostBuffer(/*layer_idx=*/1, /*shard_idx=*/0));
+  EXPECT_EQ(ref.ptr, layer1_buffer.data() + 128);
+}
+
+TEST(KVCacheManagerTest,
+     GetBlockHostPointerValueMissingBufferIsFailedPrecondition) {
+  TestKVCacheManager manager(/*num_layers=*/2, /*num_shards=*/1,
+                             /*slice_byte_size=*/128, /*host_blocks=*/2);
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> layer1,
+                       manager.GetHostBuffer(/*layer_idx=*/1, /*shard_idx=*/0));
+  EXPECT_THAT(manager.GetBlockHostPointerValue(/*layer_idx=*/1,
+                                               /*shard_idx=*/0, /*block_id=*/1),
+              IsOkAndHolds(reinterpret_cast<uintptr_t>(layer1.data() + 128)));
+
+  manager.layers_[1].shards[0].ReleaseMemory();
+
+  EXPECT_THAT(manager.GetBlockHostPointerValue(/*layer_idx=*/1,
+                                               /*shard_idx=*/0, /*block_id=*/0),
+              StatusIs(absl::StatusCode::kFailedPrecondition,
+                       HasSubstr("layer 1 shard 0 has no host buffer")));
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> layer0,
+                       manager.GetHostBuffer(/*layer_idx=*/0, /*shard_idx=*/0));
+  EXPECT_THAT(manager.GetBlockHostPointerValue(/*layer_idx=*/0,
+                                               /*shard_idx=*/0, /*block_id=*/1),
+              IsOkAndHolds(reinterpret_cast<uintptr_t>(layer0.data() + 128)));
+}
+
+TEST(KVCacheManagerTest, GetBlockHostPointerValueBadLayerIsOutOfRange) {
+  TestKVCacheManager manager(/*num_layers=*/2, /*num_shards=*/1,
+                             /*slice_byte_size=*/128, /*host_blocks=*/2);
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> layer1,
+                       manager.GetHostBuffer(/*layer_idx=*/1, /*shard_idx=*/0));
+  EXPECT_THAT(manager.GetBlockHostPointerValue(/*layer_idx=*/1,
+                                               /*shard_idx=*/0, /*block_id=*/1),
+              IsOkAndHolds(reinterpret_cast<uintptr_t>(layer1.data() + 128)));
+
+  EXPECT_THAT(manager.GetBlockHostPointerValue(/*layer_idx=*/2,
+                                               /*shard_idx=*/0, /*block_id=*/0),
+              StatusIs(absl::StatusCode::kOutOfRange,
+                       HasSubstr("layer_idx 2 out of range: 2 host layers")));
+}
+
+TEST(KVCacheManagerTest, ImplicitBlockArrayHostSpanWithoutHostBufferIsEmpty) {
+  TestKVCacheManager manager(/*num_layers=*/2, /*num_shards=*/1,
+                             /*slice_byte_size=*/128, /*host_blocks=*/2);
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> layer1,
+                       manager.GetHostBuffer(/*layer_idx=*/1, /*shard_idx=*/0));
+  TF_ASSERT_OK_AND_ASSIGN(
+      absl::Span<const uint8_t> span,
+      manager.GetBlockArrayHostSpan(/*block_array_idx=*/1, /*shard_idx=*/0));
+  EXPECT_EQ(span.data(), layer1.data());
+  EXPECT_EQ(span.size(), 256);
+
+  manager.layers_[1].shards[0].ReleaseMemory();
+
+  TF_ASSERT_OK_AND_ASSIGN(span, manager.GetBlockArrayHostSpan(
+                                 /*block_array_idx=*/1, /*shard_idx=*/0));
+  EXPECT_EQ(span.data(), nullptr);
+  EXPECT_TRUE(span.empty());
+}
+
+TEST(KVCacheManagerTest, ImplicitBlockArrayHostSpanZeroShardLayerIsOutOfRange) {
+  TestKVCacheManager manager(/*num_layers=*/2, /*num_shards=*/1,
+                             /*slice_byte_size=*/128, /*host_blocks=*/2);
+  manager.layers_[1].shards.clear();
+
+  EXPECT_THAT(
+      manager.GetBlockArrayHostSpan(/*block_array_idx=*/1, /*shard_idx=*/0),
+      StatusIs(absl::StatusCode::kOutOfRange,
+               HasSubstr("shard_idx 0 out of range: layer 1 has no shards")));
+  TF_ASSERT_OK_AND_ASSIGN(
+      absl::Span<const uint8_t> span,
+      manager.GetBlockArrayHostSpan(/*block_array_idx=*/0, /*shard_idx=*/0));
+  EXPECT_EQ(span.size(), 256);
+}
+
+TEST(KVCacheManagerTest,
+     ExplicitBlockArrayHostSpanWithoutHostBufferIsFailedPrecondition) {
+  TestKVCacheManager manager(/*num_layers=*/2, /*num_shards=*/1,
+                             /*slice_byte_size=*/128, /*host_blocks=*/4);
+  ABSL_ASSERT_OK(manager.RegisterPools({DensePool(
+      "kind_a", /*storage_index=*/1, /*base_offset=*/128, /*stride=*/64,
+      /*num_blocks=*/4)}));
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> storage1,
+                       manager.GetHostBuffer(/*layer_idx=*/1, /*shard_idx=*/0));
+  TF_ASSERT_OK_AND_ASSIGN(
+      absl::Span<const uint8_t> span,
+      manager.GetBlockArrayHostSpan(/*block_array_idx=*/0, /*shard_idx=*/0));
+  EXPECT_EQ(span.data(), storage1.data() + 128);
+  EXPECT_EQ(span.size(), 4 * 64);
+
+  manager.layers_[1].shards[0].ReleaseMemory();
+
+  EXPECT_THAT(
+      manager.GetBlockArrayHostSpan(/*block_array_idx=*/0, /*shard_idx=*/0),
+      StatusIs(absl::StatusCode::kFailedPrecondition,
+               HasSubstr("pool 0 storage 1 host layer 1 shard 0 has no host "
+                         "buffer: layer 1 shard 0 has no host buffer")));
+}
+
+TEST(KVCacheManagerTest,
+     RegisterPoolsWithoutHostBufferLeavesStorageSizeUnknown) {
+  TestKVCacheManager manager(/*num_layers=*/2, /*num_shards=*/1,
+                             /*slice_byte_size=*/128, /*host_blocks=*/2);
+  // 4 blocks x 128 bytes exceed the 256-byte host buffer of storage 1.
+  const PoolSpec oversized = DensePool("kind_a", /*storage_index=*/1,
+                                       /*base_offset=*/0, /*stride=*/128,
+                                       /*num_blocks=*/4);
+  EXPECT_THAT(manager.RegisterPools({oversized}),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("exceeds storage bytes")));
+
+  manager.layers_[1].shards[0].ReleaseMemory();
+
+  ABSL_EXPECT_OK(manager.RegisterPools({oversized}));
+}
+
+TEST(KVCacheManagerTest, RegisterPoolsRejectsZeroShardStorage) {
+  TestKVCacheManager manager(/*num_layers=*/2, /*num_shards=*/1,
+                             /*slice_byte_size=*/128, /*host_blocks=*/2);
+  manager.layers_[1].shards.clear();
+
+  EXPECT_THAT(
+      manager.RegisterPools({DensePool("kind_a", /*storage_index=*/1,
+                                       /*base_offset=*/0, /*stride=*/128,
+                                       /*num_blocks=*/2)}),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("invalid pool 0: shard_idx 0 out of range: layer 1 "
+                         "has no shards")));
+  ABSL_EXPECT_OK(manager.RegisterPools({DensePool(
+      "kind_a", /*storage_index=*/0, /*base_offset=*/0, /*stride=*/128,
+      /*num_blocks=*/2)}));
+}
+
+TEST(KVCacheManagerTest,
+     RegisterPoolsWithoutHostLayerLeavesStorageSizeUnknown) {
+  TestKVCacheManager manager(/*num_layers=*/2, /*num_shards=*/1,
+                             /*slice_byte_size=*/128, /*host_blocks=*/2,
+                             /*num_staging_layers=*/1);
+  ASSERT_EQ(manager.num_host_layers(), 1);
+  ASSERT_EQ(manager.buffer_holds_[1].physical_size, 0);
+  // 4 blocks x 128 bytes exceed the 256-byte host buffer of storage 0.
+  EXPECT_THAT(manager.RegisterPools(
+                  {DensePool("kind_a", /*storage_index=*/0, /*base_offset=*/0,
+                             /*stride=*/128, /*num_blocks=*/4)}),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("exceeds storage bytes")));
+
+  ABSL_EXPECT_OK(manager.RegisterPools({DensePool(
+      "kind_a", /*storage_index=*/1, /*base_offset=*/0, /*stride=*/128,
+      /*num_blocks=*/4)}));
+  EXPECT_TRUE(manager.has_explicit_pools());
+}
+
+TEST(KVCacheManagerTest, ImplicitPoolsSkipStorageWithoutHostLayer) {
+  TestKVCacheManager manager(/*num_layers=*/2, /*num_shards=*/1,
+                             /*slice_byte_size=*/128, /*host_blocks=*/2,
+                             /*num_staging_layers=*/1);
+  ASSERT_EQ(manager.num_host_layers(), 1);
+
+  absl::ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);
+  EXPECT_CALL(log, Log(absl::LogSeverity::kError, _,
+                       HasSubstr("No implicit pool for storage")))
+      .Times(0);
+  log.StartCapturingLogs();
+  EXPECT_EQ(manager.num_pools(), 1);
+  const PoolSpec* pool = manager.pool(0);
+  ASSERT_NE(pool, nullptr);
+  EXPECT_EQ(pool->storage_index, 0);
+  EXPECT_EQ(pool->num_blocks, 2);
+}
+
+TEST(KVCacheManagerTest, ImplicitPoolsSkipStorageWithoutHostBuffer) {
+  TestKVCacheManager manager(/*num_layers=*/2, /*num_shards=*/1,
+                             /*slice_byte_size=*/128, /*host_blocks=*/2);
+  manager.layers_[0].shards[0].ReleaseMemory();
+
+  absl::ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);
+  EXPECT_CALL(log, Log(absl::LogSeverity::kError, _,
+                       HasSubstr("No implicit pool for storage")))
+      .Times(0);
+  log.StartCapturingLogs();
+  EXPECT_EQ(manager.num_pools(), 1);
+  const PoolSpec* pool = manager.pool(0);
+  ASSERT_NE(pool, nullptr);
+  EXPECT_EQ(pool->storage_index, 1);
+  EXPECT_EQ(pool->num_blocks, 2);
+}
+
+TEST(KVCacheManagerTest, ImplicitPoolsSkipZeroShardStorage) {
+  TestKVCacheManager manager(/*num_layers=*/2, /*num_shards=*/1,
+                             /*slice_byte_size=*/128, /*host_blocks=*/2);
+  manager.layers_[0].shards.clear();
+
+  absl::ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);
+  EXPECT_CALL(log, Log(absl::LogSeverity::kError, _,
+                       AllOf(HasSubstr("No implicit pool for storage 0"),
+                             HasSubstr("layer 0 has no shards"))))
+      .Times(1);
+  log.StartCapturingLogs();
+  EXPECT_EQ(manager.num_pools(), 1);
+  const PoolSpec* pool = manager.pool(0);
+  ASSERT_NE(pool, nullptr);
+  EXPECT_EQ(pool->storage_index, 1);
+  EXPECT_EQ(pool->num_blocks, 2);
+}
+
+TEST(KVCacheManagerTest, ExplicitBlockChunksWithoutHostBufferAreEmpty) {
+  TestKVCacheManager manager(/*num_layers=*/2, /*num_shards=*/1,
+                             /*slice_byte_size=*/128, /*host_blocks=*/4);
+  ABSL_ASSERT_OK(manager.RegisterPools({DensePool(
+      "kind_a", /*storage_index=*/1, /*base_offset=*/128, /*stride=*/64,
+      /*num_blocks=*/4)}));
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> storage1,
+                       manager.GetHostBuffer(/*layer_idx=*/1, /*shard_idx=*/0));
+  const std::vector<int64_t> block_ids = {0, 2};
+  std::vector<transport::BlockChunk> chunks = manager.GetBlockChunks(
+      /*pool_idx=*/0, /*shard_idx=*/0, block_ids, /*total_bytes=*/128,
+      /*uuid=*/0);
+  ASSERT_EQ(chunks.size(), 2);
+  EXPECT_EQ(chunks[1].ptr, storage1.data() + 128 + 2 * 64);
+
+  manager.layers_[1].shards[0].ReleaseMemory();
+
+  absl::ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);
+  EXPECT_CALL(log, Log(absl::LogSeverity::kError, _,
+                       HasSubstr("No block chunks for pool")))
+      .Times(0);
+  log.StartCapturingLogs();
+  chunks = manager.GetBlockChunks(/*pool_idx=*/0, /*shard_idx=*/0, block_ids,
+                                  /*total_bytes=*/128, /*uuid=*/0);
+  EXPECT_TRUE(chunks.empty());
+}
+
+TEST(KVCacheManagerTest, ExplicitBlockChunksZeroShardStorageLogsError) {
+  TestKVCacheManager manager(/*num_layers=*/2, /*num_shards=*/1,
+                             /*slice_byte_size=*/128, /*host_blocks=*/4);
+  ABSL_ASSERT_OK(manager.RegisterPools({DensePool(
+      "kind_a", /*storage_index=*/1, /*base_offset=*/128, /*stride=*/64,
+      /*num_blocks=*/4)}));
+  const std::vector<int64_t> block_ids = {0, 2};
+  std::vector<transport::BlockChunk> chunks = manager.GetBlockChunks(
+      /*pool_idx=*/0, /*shard_idx=*/0, block_ids, /*total_bytes=*/128,
+      /*uuid=*/0);
+  ASSERT_EQ(chunks.size(), 2);
+
+  manager.layers_[1].shards.clear();
+
+  absl::ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);
+  EXPECT_CALL(log,
+              Log(absl::LogSeverity::kError, _,
+                  AllOf(HasSubstr("No block chunks for pool 0 host layer 1"),
+                        HasSubstr("layer 1 has no shards"))))
+      .Times(1);
+  log.StartCapturingLogs();
+  chunks = manager.GetBlockChunks(/*pool_idx=*/0, /*shard_idx=*/0, block_ids,
+                                  /*total_bytes=*/128, /*uuid=*/0);
+  EXPECT_TRUE(chunks.empty());
+}
+
+TEST(KVCacheManagerTest, ImplicitBlockChunksWithoutHostBufferHaveNullPtrs) {
+  TestKVCacheManager manager(/*num_layers=*/2, /*num_shards=*/1,
+                             /*slice_byte_size=*/128, /*host_blocks=*/2);
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> layer1,
+                       manager.GetHostBuffer(/*layer_idx=*/1, /*shard_idx=*/0));
+  const std::vector<int64_t> block_ids = {0, 1};
+  std::vector<transport::BlockChunk> chunks = manager.GetBlockChunks(
+      /*layer_idx=*/1, /*shard_idx=*/0, block_ids, /*total_bytes=*/256,
+      /*uuid=*/0);
+  ASSERT_EQ(chunks.size(), 2);
+  EXPECT_EQ(chunks[1].ptr, layer1.data() + 128);
+
+  manager.layers_[1].shards[0].ReleaseMemory();
+
+  chunks = manager.GetBlockChunks(/*layer_idx=*/1, /*shard_idx=*/0, block_ids,
+                                  /*total_bytes=*/256, /*uuid=*/0);
+  ASSERT_EQ(chunks.size(), 2);
+  EXPECT_EQ(chunks[0].ptr, nullptr);
+  EXPECT_EQ(chunks[1].ptr, nullptr);
+  EXPECT_EQ(chunks[1].size, 128);
+}
+
+TEST(KVCacheManagerTest, ImplicitBlockChunksPastHostLayersAreEmpty) {
+  TestKVCacheManager manager(/*num_layers=*/2, /*num_shards=*/1,
+                             /*slice_byte_size=*/128, /*host_blocks=*/2);
+  const std::vector<int64_t> block_ids = {0, 1};
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> layer1,
+                       manager.GetHostBuffer(/*layer_idx=*/1, /*shard_idx=*/0));
+  std::vector<transport::BlockChunk> chunks = manager.GetBlockChunks(
+      /*layer_idx=*/1, /*shard_idx=*/0, block_ids, /*total_bytes=*/256,
+      /*uuid=*/0);
+  ASSERT_EQ(chunks.size(), 2);
+  EXPECT_EQ(chunks[0].ptr, layer1.data());
+
+  // A layer past num_host_layers() is a bad index, so it is logged.
+  absl::ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);
+  EXPECT_CALL(log,
+              Log(absl::LogSeverity::kError, _,
+                  AllOf(HasSubstr("No block chunks for layer 2 host layer 2"),
+                        HasSubstr("layer_idx 2 out of range: 2 host layers"))))
+      .Times(1);
+  log.StartCapturingLogs();
+  chunks = manager.GetBlockChunks(/*layer_idx=*/2, /*shard_idx=*/0, block_ids,
+                                  /*total_bytes=*/256, /*uuid=*/0);
+  EXPECT_TRUE(chunks.empty());
+}
+
+TEST(KVCacheManagerTest, BlockHostPointerWithoutHostLayerIsNull) {
+  TestKVCacheManager manager(/*num_layers=*/2, /*num_shards=*/1,
+                             /*slice_byte_size=*/128, /*host_blocks=*/2,
+                             /*num_staging_layers=*/1);
+  ASSERT_EQ(manager.num_host_layers(), 1);
+  ABSL_ASSERT_OK(manager.RegisterPools({
+      DensePool("kind_a", /*storage_index=*/0, /*base_offset=*/0,
+                /*stride=*/128, /*num_blocks=*/2),
+      DensePool("kind_a", /*storage_index=*/1, /*base_offset=*/0,
+                /*stride=*/128, /*num_blocks=*/2),
+  }));
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> storage0,
+                       manager.GetHostBuffer(/*layer_idx=*/0, /*shard_idx=*/0));
+
+  EXPECT_EQ(manager.GetBlockHostPointer(/*pool_idx=*/0, /*shard_idx=*/0,
+                                        /*block_id=*/1),
+            storage0.data() + 128);
+
+  // A storage past num_host_layers() is tolerated, not logged.
+  absl::ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);
+  EXPECT_CALL(log, Log(absl::LogSeverity::kError, _,
+                       HasSubstr("No host pointer for pool")))
+      .Times(0);
+  log.StartCapturingLogs();
+  EXPECT_EQ(manager.GetBlockHostPointer(/*pool_idx=*/1, /*shard_idx=*/0,
+                                        /*block_id=*/1),
+            nullptr);
+}
+
+TEST(KVCacheManagerTest, BlockHostPointerWithoutHostBufferIsNull) {
+  TestKVCacheManager manager(/*num_layers=*/2, /*num_shards=*/1,
+                             /*slice_byte_size=*/128, /*host_blocks=*/4);
+  ABSL_ASSERT_OK(manager.RegisterPools({DensePool(
+      "kind_a", /*storage_index=*/1, /*base_offset=*/128, /*stride=*/64,
+      /*num_blocks=*/4)}));
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> storage1,
+                       manager.GetHostBuffer(/*layer_idx=*/1, /*shard_idx=*/0));
+  EXPECT_EQ(manager.GetBlockHostPointer(/*pool_idx=*/0, /*shard_idx=*/0,
+                                        /*block_id=*/2),
+            storage1.data() + 128 + 2 * 64);
+
+  manager.layers_[1].shards[0].ReleaseMemory();
+
+  // A missing host buffer is tolerated, not logged.
+  absl::ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);
+  EXPECT_CALL(log, Log(absl::LogSeverity::kError, _,
+                       HasSubstr("No host pointer for pool")))
+      .Times(0);
+  log.StartCapturingLogs();
+  EXPECT_EQ(manager.GetBlockHostPointer(/*pool_idx=*/0, /*shard_idx=*/0,
+                                        /*block_id=*/2),
+            nullptr);
+}
+
+TEST(KVCacheManagerTest, BlockHostPointerZeroShardStorageLogsError) {
+  TestKVCacheManager manager(/*num_layers=*/2, /*num_shards=*/1,
+                             /*slice_byte_size=*/128, /*host_blocks=*/4);
+  ABSL_ASSERT_OK(manager.RegisterPools({DensePool(
+      "kind_a", /*storage_index=*/1, /*base_offset=*/128, /*stride=*/64,
+      /*num_blocks=*/4)}));
+  manager.layers_[1].shards.clear();
+
+  absl::ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);
+  EXPECT_CALL(log, Log(absl::LogSeverity::kError, _,
+                       AllOf(HasSubstr("No host pointer for pool 0 block 2"),
+                             HasSubstr("layer 1 has no shards"))))
+      .Times(1);
+  log.StartCapturingLogs();
+  EXPECT_EQ(manager.GetBlockHostPointer(/*pool_idx=*/0, /*shard_idx=*/0,
+                                        /*block_id=*/2),
+            nullptr);
+}
+
+TEST(KVCacheManagerTest, ResolveBlockSlicesRejectsBlockPastHostBuffer) {
+  TestKVCacheManager manager(/*num_layers=*/2, /*num_shards=*/1,
+                             /*slice_byte_size=*/128, /*host_blocks=*/2);
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> layer1,
+                       manager.GetHostBuffer(/*layer_idx=*/1, /*shard_idx=*/0));
+  std::vector<backends::HostBufferDescriptor> slices =
+      manager.ResolveBlockSlices(/*staging_block_id=*/1);
+  ASSERT_EQ(slices.size(), 2);
+  EXPECT_EQ(slices[1].ptr, layer1.data() + 128);
+  EXPECT_EQ(slices[1].size, 128);
+
+  // Block 2 starts at byte 256, the end of each 256-byte host buffer.
+  EXPECT_TRUE(manager.ResolveBlockSlices(/*staging_block_id=*/2).empty());
+  EXPECT_TRUE(manager.ResolveBlockSlices(/*staging_block_id=*/3).empty());
+
+  manager.layers_[1].shards[0].ReleaseMemory();
+  absl::ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);
+  EXPECT_CALL(
+      log, Log(absl::LogSeverity::kError, _,
+               AllOf(HasSubstr("No host bytes for staging_block_id 0 in layer "
+                               "1, shard 0"),
+                     HasSubstr("layer 1 shard 0 has no host buffer"))))
+      .Times(1);
+  log.StartCapturingLogs();
+  EXPECT_TRUE(manager.ResolveBlockSlices(/*staging_block_id=*/0).empty());
 }
 
 TEST(KVCacheManagerTest, UnregisterActivePlanAllowsUuidReuse) {
@@ -770,8 +1191,9 @@ TEST(KVCacheManagerTest, AsymmetricBlockSizesGetBlockChunks) {
   ASSERT_EQ(sender_chunks.size(), 1);
   EXPECT_EQ(sender_chunks[0].size, 128);
   // Verify pointer offset
-  uint8_t* sender_base =
-      sender.GetHostPointer(/*layer_idx=*/0, /*shard_idx=*/0);
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> sender_host_buffer,
+                       sender.GetHostBuffer(/*layer_idx=*/0, /*shard_idx=*/0));
+  uint8_t* sender_base = sender_host_buffer.data();
   EXPECT_EQ(sender_chunks[0].ptr, sender_base + 64);
 
   // 4. Resolve chunks on Receiver (should return offset 192 from block 0 base)
@@ -783,8 +1205,10 @@ TEST(KVCacheManagerTest, AsymmetricBlockSizesGetBlockChunks) {
   ASSERT_EQ(receiver_chunks.size(), 1);
   EXPECT_EQ(receiver_chunks[0].size, 128);
   // Verify pointer offset
-  uint8_t* receiver_base =
-      receiver.GetHostPointer(/*layer_idx=*/0, /*shard_idx=*/0);
+  TF_ASSERT_OK_AND_ASSIGN(
+      absl::Span<uint8_t> receiver_host_buffer,
+      receiver.GetHostBuffer(/*layer_idx=*/0, /*shard_idx=*/0));
+  uint8_t* receiver_base = receiver_host_buffer.data();
   EXPECT_EQ(receiver_chunks[0].ptr, receiver_base + 192);
 }
 
@@ -1047,11 +1471,13 @@ TEST(KVCacheManagerTest, D2hWritePipelinedSuccess) {
   std::string receiver_peer =
       absl::StrCat(receiver.local_ip(), ":", *receiver_port);
 
-  uint8_t* sender_buf = sender.GetHostPointer(/*layer_idx=*/0, /*shard_idx=*/0);
-  uint8_t* receiver_buf =
-      receiver.GetHostPointer(/*layer_idx=*/0, /*shard_idx=*/0);
-  ASSERT_NE(sender_buf, nullptr);
-  ASSERT_NE(receiver_buf, nullptr);
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> sender_buffer,
+                       sender.GetHostBuffer(/*layer_idx=*/0, /*shard_idx=*/0));
+  TF_ASSERT_OK_AND_ASSIGN(
+      absl::Span<uint8_t> receiver_buffer,
+      receiver.GetHostBuffer(/*layer_idx=*/0, /*shard_idx=*/0));
+  uint8_t* sender_buf = sender_buffer.data();
+  uint8_t* receiver_buf = receiver_buffer.data();
 
   std::memset(sender_buf, 0xAB, 128);
   std::memset(sender_buf + 128, 0xCD, 128);
@@ -1089,13 +1515,15 @@ TEST(KVCacheManagerTest, H2dReadSuccess) {
   ASSERT_TRUE(sender_port.has_value());
   std::string sender_peer = absl::StrCat(sender.local_ip(), ":", *sender_port);
 
-  uint8_t* sender_buf = sender.GetHostPointer(/*layer_idx=*/0, /*shard_idx=*/0);
-  ASSERT_NE(sender_buf, nullptr);
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> sender_buffer,
+                       sender.GetHostBuffer(/*layer_idx=*/0, /*shard_idx=*/0));
+  uint8_t* sender_buf = sender_buffer.data();
   std::memset(sender_buf, 0xEF, 128);
 
-  uint8_t* receiver_buf =
-      receiver.GetHostPointer(/*layer_idx=*/0, /*shard_idx=*/0);
-  ASSERT_NE(receiver_buf, nullptr);
+  TF_ASSERT_OK_AND_ASSIGN(
+      absl::Span<uint8_t> receiver_buffer,
+      receiver.GetHostBuffer(/*layer_idx=*/0, /*shard_idx=*/0));
+  uint8_t* receiver_buf = receiver_buffer.data();
   std::memset(receiver_buf, 0, 256);
 
   // Test empty src_offsets returns OK empty future
@@ -1125,11 +1553,13 @@ TEST(KVCacheManagerTest, H2dReadPipelinedSuccess) {
   ASSERT_TRUE(sender_port.has_value());
   std::string sender_peer = absl::StrCat(sender.local_ip(), ":", *sender_port);
 
-  uint8_t* sender_buf = sender.GetHostPointer(/*layer_idx=*/0, /*shard_idx=*/0);
-  uint8_t* receiver_buf =
-      receiver.GetHostPointer(/*layer_idx=*/0, /*shard_idx=*/0);
-  ASSERT_NE(sender_buf, nullptr);
-  ASSERT_NE(receiver_buf, nullptr);
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> sender_buffer,
+                       sender.GetHostBuffer(/*layer_idx=*/0, /*shard_idx=*/0));
+  TF_ASSERT_OK_AND_ASSIGN(
+      absl::Span<uint8_t> receiver_buffer,
+      receiver.GetHostBuffer(/*layer_idx=*/0, /*shard_idx=*/0));
+  uint8_t* sender_buf = sender_buffer.data();
+  uint8_t* receiver_buf = receiver_buffer.data();
 
   std::memset(sender_buf, 0x55, 128);
   std::memset(sender_buf + 128, 0x66, 128);
@@ -1162,8 +1592,9 @@ TEST(KVCacheManagerTest, H2dReadCallsH2dForTpuHbmDestination) {
   ASSERT_TRUE(sender_port.has_value());
   std::string sender_peer = absl::StrCat(sender.local_ip(), ":", *sender_port);
 
-  uint8_t* sender_buf = sender.GetHostPointer(/*layer_idx=*/0, /*shard_idx=*/0);
-  ASSERT_NE(sender_buf, nullptr);
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> sender_buffer,
+                       sender.GetHostBuffer(/*layer_idx=*/0, /*shard_idx=*/0));
+  uint8_t* sender_buf = sender_buffer.data();
   std::memset(sender_buf, 0x77, 128);
 
   TF_ASSERT_OK_AND_ASSIGN(
@@ -1191,11 +1622,13 @@ TEST(KVCacheManagerTest, H2dWriteSuccess) {
   std::string receiver_peer =
       absl::StrCat(receiver.local_ip(), ":", *receiver_port);
 
-  uint8_t* sender_buf = sender.GetHostPointer(/*layer_idx=*/0, /*shard_idx=*/0);
-  uint8_t* receiver_buf =
-      receiver.GetHostPointer(/*layer_idx=*/0, /*shard_idx=*/0);
-  ASSERT_NE(sender_buf, nullptr);
-  ASSERT_NE(receiver_buf, nullptr);
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> sender_buffer,
+                       sender.GetHostBuffer(/*layer_idx=*/0, /*shard_idx=*/0));
+  TF_ASSERT_OK_AND_ASSIGN(
+      absl::Span<uint8_t> receiver_buffer,
+      receiver.GetHostBuffer(/*layer_idx=*/0, /*shard_idx=*/0));
+  uint8_t* sender_buf = sender_buffer.data();
+  uint8_t* receiver_buf = receiver_buffer.data();
 
   std::memset(sender_buf, 0xCD, 128);
   std::memset(receiver_buf, 0, 256);
@@ -1228,11 +1661,13 @@ TEST(KVCacheManagerTest, H2dWritePipelinedSuccess) {
   std::string receiver_peer =
       absl::StrCat(receiver.local_ip(), ":", *receiver_port);
 
-  uint8_t* sender_buf = sender.GetHostPointer(/*layer_idx=*/0, /*shard_idx=*/0);
-  uint8_t* receiver_buf =
-      receiver.GetHostPointer(/*layer_idx=*/0, /*shard_idx=*/0);
-  ASSERT_NE(sender_buf, nullptr);
-  ASSERT_NE(receiver_buf, nullptr);
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> sender_buffer,
+                       sender.GetHostBuffer(/*layer_idx=*/0, /*shard_idx=*/0));
+  TF_ASSERT_OK_AND_ASSIGN(
+      absl::Span<uint8_t> receiver_buffer,
+      receiver.GetHostBuffer(/*layer_idx=*/0, /*shard_idx=*/0));
+  uint8_t* sender_buf = sender_buffer.data();
+  uint8_t* receiver_buf = receiver_buffer.data();
 
   std::memset(sender_buf, 0x33, 128);
   std::memset(sender_buf + 128, 0x44, 128);
@@ -1269,11 +1704,13 @@ TEST(KVCacheManagerTest, H2dReadExplicitStagingDoesNotClobberAliasedBlock) {
   ASSERT_TRUE(sender_port.has_value());
   std::string sender_peer = absl::StrCat(sender.local_ip(), ":", *sender_port);
 
-  uint8_t* sender_buf = sender.GetHostPointer(/*layer_idx=*/0, /*shard_idx=*/0);
-  uint8_t* receiver_buf =
-      receiver.GetHostPointer(/*layer_idx=*/0, /*shard_idx=*/0);
-  ASSERT_NE(sender_buf, nullptr);
-  ASSERT_NE(receiver_buf, nullptr);
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> sender_buffer,
+                       sender.GetHostBuffer(/*layer_idx=*/0, /*shard_idx=*/0));
+  TF_ASSERT_OK_AND_ASSIGN(
+      absl::Span<uint8_t> receiver_buffer,
+      receiver.GetHostBuffer(/*layer_idx=*/0, /*shard_idx=*/0));
+  uint8_t* sender_buf = sender_buffer.data();
+  uint8_t* receiver_buf = receiver_buffer.data();
 
   std::memset(sender_buf, 0xEF, 128);
   // Sentinel in receiver's local block 0 -- same id as the REMOTE src block.
@@ -1310,11 +1747,13 @@ TEST(KVCacheManagerTest, D2hWriteExplicitStagingIsPushedNotAliasedBlock) {
   std::string receiver_peer =
       absl::StrCat(receiver.local_ip(), ":", *receiver_port);
 
-  uint8_t* sender_buf = sender.GetHostPointer(/*layer_idx=*/0, /*shard_idx=*/0);
-  uint8_t* receiver_buf =
-      receiver.GetHostPointer(/*layer_idx=*/0, /*shard_idx=*/0);
-  ASSERT_NE(sender_buf, nullptr);
-  ASSERT_NE(receiver_buf, nullptr);
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> sender_buffer,
+                       sender.GetHostBuffer(/*layer_idx=*/0, /*shard_idx=*/0));
+  TF_ASSERT_OK_AND_ASSIGN(
+      absl::Span<uint8_t> receiver_buffer,
+      receiver.GetHostBuffer(/*layer_idx=*/0, /*shard_idx=*/0));
+  uint8_t* sender_buf = sender_buffer.data();
+  uint8_t* receiver_buf = receiver_buffer.data();
 
   // Staging block 0 holds the payload (the mocked D2h stage is a no-op, so
   // the pre-seeded content is what gets pushed). Local block 1 -- same id as
@@ -2804,9 +3243,10 @@ TEST(KVCacheManagerTest, AllLayerDispatchWithBoundedStagingFailsImmediately) {
   ASSERT_NO_FATAL_FAILURE(rig.Init(/*num_staging_layers=*/1));
   ASSERT_EQ(rig.manager->num_host_layers(), 1);
 
-  uint8_t* host_ptr =
-      rig.manager->GetHostPointer(/*layer_idx=*/0, /*shard_idx=*/0);
-  ASSERT_NE(host_ptr, nullptr);
+  TF_ASSERT_OK_AND_ASSIGN(
+      absl::Span<uint8_t> host,
+      rig.manager->GetHostBuffer(/*layer_idx=*/0, /*shard_idx=*/0));
+  uint8_t* host_ptr = host.data();
   std::memset(host_ptr, 0x55, BoundedStagingTestRig::kBlockBytes);
 
   // Sync and async all-layer dispatches (`layer_idx` unset) fail immediately
@@ -2853,9 +3293,10 @@ TEST(KVCacheManagerTest, SingleLayerDispatchWithBoundedStagingSucceeds) {
   ASSERT_NO_FATAL_FAILURE(rig.Init(/*num_staging_layers=*/1));
   ASSERT_EQ(rig.manager->num_host_layers(), 1);
 
-  uint8_t* host_ptr =
-      rig.manager->GetHostPointer(/*layer_idx=*/0, /*shard_idx=*/0);
-  ASSERT_NE(host_ptr, nullptr);
+  TF_ASSERT_OK_AND_ASSIGN(
+      absl::Span<uint8_t> host,
+      rig.manager->GetHostBuffer(/*layer_idx=*/0, /*shard_idx=*/0));
+  uint8_t* host_ptr = host.data();
 
   TF_ASSERT_OK_AND_ASSIGN(
       raiden::PjRtCopyFuture layer1_d2h,
@@ -2915,8 +3356,9 @@ TEST(KVCacheManagerTest, NumStagingLayersBoundsHostLayerBuffers) {
   std::unique_ptr<KVCacheManagerBase> bounded = rig.CreateManager(1);
   EXPECT_EQ(bounded->num_layers(), BoundedStagingTestRig::kNumLayers);
   EXPECT_EQ(bounded->num_host_layers(), 1);
-  EXPECT_NE(bounded->GetHostPointer(/*layer_idx=*/0, /*shard_idx=*/0), nullptr);
-  EXPECT_EQ(bounded->GetHostPointer(/*layer_idx=*/1, /*shard_idx=*/0), nullptr);
+  ABSL_EXPECT_OK(bounded->GetHostBuffer(/*layer_idx=*/0, /*shard_idx=*/0));
+  EXPECT_THAT(bounded->GetHostBuffer(/*layer_idx=*/1, /*shard_idx=*/0),
+              StatusIs(absl::StatusCode::kOutOfRange));
 
   // Out-of-range values are rejected rather than silently clamped.
   EXPECT_THROW(rig.CreateManager(0), std::invalid_argument);
@@ -3607,6 +4049,243 @@ TEST(KVCacheManagerTest, StorageIoTimeMsSkippedOnFailedTransfers) {
                                                   block_ids, block_ids));
   EXPECT_THAT(read_fail.Await(), StatusIs(absl::StatusCode::kNotFound));
 }
+
+// D2hWrite (pipelined, 2 chunks) and H2dWrite (single chunk) both push with
+// explicit destinations (op 6); with op 6 on Peregrine they must carry the
+// receiver's Peregrine endpoint through to the transport.
+TEST(KVCacheManagerTest, D2hWriteAndH2dWriteOverPeregrineOp6Succeed) {
+  auto cleanup =
+      absl::MakeCleanup([] { unsetenv("TPU_RAIDEN_ENABLE_PEREGRINE"); });
+  setenv("TPU_RAIDEN_ENABLE_PEREGRINE", "6", 1);
+
+  TestD2hKVCacheManager sender(/*num_layers=*/1, /*num_shards=*/1,
+                               /*slice_byte_size=*/128, /*host_blocks=*/2);
+  TestKVCacheManager receiver(/*num_layers=*/1, /*num_shards=*/1,
+                              /*slice_byte_size=*/128, /*host_blocks=*/2);
+
+  ASSERT_TRUE(receiver.local_port().has_value());
+  ASSERT_GT(receiver.peregrine_local_port(), 0);
+  const std::string data_ep =
+      absl::StrCat(receiver.local_ip(), ":", *receiver.local_port());
+  const transport::PeerEndpoint receiver_peer(
+      data_ep,
+      absl::StrCat(receiver.local_ip(), ":", receiver.peregrine_local_port()));
+
+  TF_ASSERT_OK_AND_ASSIGN(
+      absl::Span<uint8_t> sender_span,
+      sender.GetHostBuffer(/*layer_idx=*/0, /*shard_idx=*/0));
+  TF_ASSERT_OK_AND_ASSIGN(
+      absl::Span<uint8_t> receiver_span,
+      receiver.GetHostBuffer(/*layer_idx=*/0, /*shard_idx=*/0));
+  uint8_t* sender_buf = sender_span.data();
+  uint8_t* receiver_buf = receiver_span.data();
+  ASSERT_NE(sender_buf, nullptr);
+  ASSERT_NE(receiver_buf, nullptr);
+
+  std::memset(sender_buf, 0xA5, 128);
+  std::memset(sender_buf + 128, 0x5A, 128);
+  std::memset(receiver_buf, 0, 256);
+
+  TF_ASSERT_OK_AND_ASSIGN(
+      auto d2h_res,
+      sender.D2hWrite(receiver_peer, /*src_device=*/{0, 1}, /*src_host=*/{0, 1},
+                      /*dst_host=*/{0, 1}, /*copy_sizes=*/{1, 1}));
+  ABSL_ASSERT_OK(d2h_res.Await());
+  EXPECT_TRUE(std::all_of(receiver_buf, receiver_buf + 128,
+                          [](uint8_t v) { return v == 0xA5; }));
+  EXPECT_TRUE(std::all_of(receiver_buf + 128, receiver_buf + 256,
+                          [](uint8_t v) { return v == 0x5A; }));
+
+  std::memset(sender_buf, 0x3C, 128);
+  std::memset(receiver_buf, 0, 256);
+  TF_ASSERT_OK_AND_ASSIGN(
+      auto h2d_res,
+      sender.H2dWrite(receiver_peer, /*src_host=*/{0}, /*dst_host=*/{1},
+                      /*dst_device=*/{0}, /*copy_sizes=*/{1}));
+  ABSL_ASSERT_OK(h2d_res.Await());
+  EXPECT_TRUE(std::all_of(receiver_buf + 128, receiver_buf + 256,
+                          [](uint8_t v) { return v == 0x3C; }));
+
+  // Negative control: the data endpoint alone fails closed under Peregrine.
+  EXPECT_THAT(sender.H2dWrite(data_ep, /*src_host=*/{0}, /*dst_host=*/{1},
+                              /*dst_device=*/{0}, /*copy_sizes=*/{1}),
+              StatusIs(absl::StatusCode::kFailedPrecondition));
+}
+
+class CapturingSliceKVBackend : public backends::KVBackend {
+ public:
+  CapturingSliceKVBackend() : backends::KVBackend({}) {}
+  std::string name() const override { return "capturing"; }
+
+  void WriteAsync(const backends::BlockKey& /*key*/,
+                  absl::Span<const backends::HostBufferDescriptor> slices,
+                  size_t /*total_bytes*/,
+                  std::function<void(absl::Status)> callback) override {
+    absl::MutexLock lock(mu_);
+    captured_slices_.assign(slices.begin(), slices.end());
+    if (callback) callback(absl::OkStatus());
+  }
+
+  void ReadAsync(const backends::BlockKey& /*key*/,
+                 absl::Span<const backends::HostBufferDescriptor> slices,
+                 size_t /*total_bytes*/,
+                 std::function<void(absl::Status)> callback) override {
+    absl::MutexLock lock(mu_);
+    captured_slices_.assign(slices.begin(), slices.end());
+    if (callback) callback(absl::OkStatus());
+  }
+
+  void BatchExistsAsync(absl::Span<const backends::BlockKey> keys,
+                        std::function<void(std::vector<absl::StatusOr<bool>>)>
+                            callback) override {
+    if (callback) {
+      callback(std::vector<absl::StatusOr<bool>>(keys.size(), true));
+    }
+  }
+
+  std::vector<backends::HostBufferDescriptor> captured_slices() const {
+    absl::MutexLock lock(mu_);
+    return captured_slices_;
+  }
+
+ private:
+  mutable absl::Mutex mu_;
+  std::vector<backends::HostBufferDescriptor> captured_slices_
+      ABSL_GUARDED_BY(mu_);
+};
+
+TEST(KVCacheManagerTest, ResolveBlockSlicesPropagatesShmFdAndOffset) {
+  int next_region_idx = 0;
+  HostBufferAllocator fake_shm_allocator =
+      [&](size_t size_bytes, const xla::PjRtDevice* /*device*/)
+      -> absl::StatusOr<HostBufferAllocation> {
+    auto buf = std::make_shared<std::vector<uint8_t>>(size_bytes, 0);
+    HostBufferAllocation alloc;
+    alloc.ptr = buf->data();
+    alloc.size = size_bytes;
+    alloc.fd = 77;
+    alloc.fd_offset = 4096 + static_cast<int64_t>(next_region_idx++) * 8192;
+    alloc.owner = buf;
+    return alloc;
+  };
+
+  // 2 layers, 1 shard, 128 bytes per block, 4 host blocks.
+  KVCacheManagerBase manager(
+      /*num_layers=*/2, /*num_shards=*/1,
+      /*slice_byte_size=*/128, /*local_port=*/std::nullopt,
+      /*host_blocks_to_allocate=*/4, /*parallelism=*/1, fake_shm_allocator);
+
+  EXPECT_EQ(manager.GetHostFd(0, 0), 77);
+  EXPECT_EQ(manager.GetHostFdOffset(0, 0), 4096);
+  EXPECT_EQ(manager.GetHostFd(1, 0), 77);
+  EXPECT_EQ(manager.GetHostFdOffset(1, 0), 4096 + 8192);
+
+  auto backend = std::make_shared<CapturingSliceKVBackend>();
+  // Staging block 2 sits at offset 2 * 128 = 256 within each layer's region.
+  TF_ASSERT_OK_AND_ASSIGN(
+      raiden::PjRtCopyFuture read_fut,
+      manager.H2dReadFromBackend({backend}, {{.block_hash = "b0"}},
+                                 /*staging_block_ids=*/{2},
+                                 /*dst_block_ids=*/{2}));
+  // Manager has no device buffers so H2D fails after ReadAsync finishes,
+  // after `backend` has already captured the resolved HostBufferDescriptors.
+  (void)read_fut.Await();
+
+  const std::vector<backends::HostBufferDescriptor> slices =
+      backend->captured_slices();
+  ASSERT_EQ(slices.size(), 2);
+  EXPECT_EQ(slices[0].fd, 77);
+  EXPECT_EQ(slices[0].offset, 4096 + 2 * 128);
+  EXPECT_EQ(slices[0].size, 128);
+  EXPECT_EQ(slices[1].fd, 77);
+  EXPECT_EQ(slices[1].offset, 4096 + 8192 + 2 * 128);
+  EXPECT_EQ(slices[1].size, 128);
+
+  // Replacing host buffers with external pointers clears stale shm metadata.
+  std::vector<uint8_t> ext0(4 * 128, 0);
+  std::vector<uint8_t> ext1(4 * 128, 0);
+  manager.SetExternalHostPointers({ext0.data(), ext1.data()},
+                                  {ext0.size(), ext1.size()});
+  EXPECT_EQ(manager.GetHostFd(0, 0), -1);
+  EXPECT_EQ(manager.GetHostFdOffset(0, 0), 0);
+  EXPECT_EQ(manager.GetHostFd(1, 0), -1);
+  EXPECT_EQ(manager.GetHostFdOffset(1, 0), 0);
+}
+
+class AllocatorTestKVCacheManager : public KVCacheManagerBase {
+ public:
+  AllocatorTestKVCacheManager(size_t num_layers, size_t num_shards,
+                              size_t slice_byte_size, int host_blocks,
+                              HostBufferAllocator host_allocator)
+      : KVCacheManagerBase(num_layers, num_shards, slice_byte_size,
+                           /*local_port=*/std::nullopt, host_blocks,
+                           /*parallelism=*/1, std::move(host_allocator)) {
+    buffer_holds_.resize(num_layers);
+    for (size_t l = 0; l < num_layers; ++l) {
+      buffer_holds_[l].holds.resize(num_shards);
+    }
+  }
+
+  void SetDeviceAndPhysicalSize(size_t layer_idx, const xla::PjRtDevice* device,
+                                size_t physical_size) {
+    buffer_holds_[layer_idx].physical_size = physical_size;
+    major_dim_size_ = 1;
+    for (auto& shard : layers_[layer_idx].shards) {
+      shard.device = device;
+      shard.device_size = physical_size;
+    }
+  }
+};
+
+TEST(KVCacheManagerTest, EnsureHostMirrorCoversUpdatesShmFdAndForwardsDevice) {
+  int call_idx = 0;
+  const xla::PjRtDevice* last_device = nullptr;
+  const auto* fake_device = reinterpret_cast<const xla::PjRtDevice*>(0x1234);
+
+  HostBufferAllocator fake_shm_allocator = [&](size_t size_bytes,
+                                               const xla::PjRtDevice* device)
+      -> absl::StatusOr<HostBufferAllocation> {
+    last_device = device;
+    auto buf = std::make_shared<std::vector<uint8_t>>(size_bytes, 0);
+    HostBufferAllocation alloc;
+    alloc.ptr = buf->data();
+    alloc.size = size_bytes;
+    alloc.fd = 50 + call_idx;
+    alloc.fd_offset = 4096 + static_cast<int64_t>(call_idx) * 16384;
+    alloc.owner = buf;
+    ++call_idx;
+    return alloc;
+  };
+
+  // Initial host mirror holds 2 blocks (256 B); RegisterPools grows it to 8.
+  AllocatorTestKVCacheManager manager(
+      /*num_layers=*/1, /*num_shards=*/1, /*slice_byte_size=*/128,
+      /*host_blocks=*/2, fake_shm_allocator);
+  EXPECT_EQ(manager.GetHostFd(0, 0), 50);
+  EXPECT_EQ(manager.GetHostFdOffset(0, 0), 4096);
+
+  manager.SetDeviceAndPhysicalSize(/*layer_idx=*/0, fake_device, 8 * 128);
+  ABSL_ASSERT_OK(manager.RegisterPools({DensePool("kind_a", 0, 0, 128, 8)}));
+  EXPECT_EQ(last_device, fake_device);
+  EXPECT_EQ(manager.GetHostFd(0, 0), 51);
+  EXPECT_EQ(manager.GetHostFdOffset(0, 0), 4096 + 16384);
+
+  auto backend = std::make_shared<CapturingSliceKVBackend>();
+  TF_ASSERT_OK_AND_ASSIGN(
+      raiden::PjRtCopyFuture read_fut,
+      manager.H2dReadFromBackend({backend}, {{.block_hash = "b5"}},
+                                 /*staging_block_ids=*/{5},
+                                 /*dst_block_ids=*/{5}));
+  (void)read_fut.Await();
+
+  const std::vector<backends::HostBufferDescriptor> slices =
+      backend->captured_slices();
+  ASSERT_EQ(slices.size(), 1);
+  EXPECT_EQ(slices[0].fd, 51);
+  EXPECT_EQ(slices[0].offset, 4096 + 16384 + 5 * 128);
+  EXPECT_EQ(slices[0].size, 128);
+}
+
 }  // namespace
 }  // namespace kv_cache
 }  // namespace tpu_raiden

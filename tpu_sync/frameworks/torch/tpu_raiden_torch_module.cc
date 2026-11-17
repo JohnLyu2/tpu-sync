@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -36,6 +37,8 @@
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
+#include "absl/types/span.h"
+#include "xla/future.h"
 #include "xla/pjrt/status_casters.h"
 #include "tpu_sync/core/raiden_future.h"
 #include "tpu_sync/core/raw_transfer_core.h"
@@ -52,7 +55,10 @@
 #include "tpu_sync/kv_cache/kv_cache_store_wrapper.h"
 #include "tpu_sync/kv_cache/reshard/reshard_client.h"
 #include "tpu_sync/rpc/raiden_service.pb.h"
+#include "tpu_sync/solutions/mooncake/mooncake_provider.h"
+#include "tpu_sync/solutions/mooncake/torch/mooncake_provider_bindings.h"
 #include "tpu_sync/telemetry/python/telemetry_binding.h"
+#include "tpu_sync/transport/peer_endpoint.h"
 
 namespace nb = nanobind;
 
@@ -187,6 +193,15 @@ struct ClientHandle {
 }  // namespace tpu_raiden
 
 using ::tpu_raiden::kv_cache::ToStdStringVector;
+
+// Mooncake dlopen()s this extension to serve the handles that its
+// mooncake_provider submodule exports, so the entry point is defined here, in
+// the extension's own sources; see
+// tpu_sync/solutions/mooncake/mooncake_provider.h.
+extern "C" int mc_tpu_buffer_provider_get(
+    raiden::mooncake::ProviderTable* out) {
+  return raiden::mooncake::GetProviderTable(out);
+}
 
 NB_MODULE(_tpu_raiden_torch, m) {
   // =========================================================================
@@ -345,10 +360,11 @@ NB_MODULE(_tpu_raiden_torch, m) {
           [](KVCacheManager& self, uint64_t uuid, const std::string& peer,
              const std::vector<int>& src_block_ids,
              const std::vector<int>& dst_block_ids, int layer_idx,
-             int parallelism) {
-            absl::Status status =
-                self.PushRegisteredPlan(uuid, peer, src_block_ids,
-                                        dst_block_ids, layer_idx, parallelism);
+             int parallelism, const std::string& peregrine_endpoint) {
+            absl::Status status = self.PushRegisteredPlan(
+                uuid,
+                tpu_raiden::transport::PeerEndpoint(peer, peregrine_endpoint),
+                src_block_ids, dst_block_ids, layer_idx, parallelism);
             if (!status.ok()) {
               throw std::runtime_error(
                   "KVCacheManager push_registered_plan failed: " +
@@ -357,7 +373,8 @@ NB_MODULE(_tpu_raiden_torch, m) {
           },
           nb::arg("uuid"), nb::arg("peer"), nb::arg("src_block_ids"),
           nb::arg("dst_block_ids"), nb::arg("layer_idx") = -1,
-          nb::arg("parallelism") = 1, nb::call_guard<nb::gil_scoped_release>())
+          nb::arg("parallelism") = 1, nb::arg("peregrine_endpoint") = "",
+          nb::call_guard<nb::gil_scoped_release>())
       .def(
           "read_block_bytes",
           [](KVCacheManager& self, size_t layer_idx, int block_id) {
@@ -586,6 +603,7 @@ NB_MODULE(_tpu_raiden_torch, m) {
                nb::dict d;
                d["endpoint"] = ep.endpoint;
                d["shards"] = ep.shards;
+               d["peregrine_endpoint"] = ep.peregrine_endpoint;
                py_eps.append(d);
              }
              return py_eps;
@@ -593,6 +611,8 @@ NB_MODULE(_tpu_raiden_torch, m) {
       .def_prop_ro("listener_port", &KVCacheManager::listener_port)
       .def_prop_ro("is_listener_active", &KVCacheManager::is_listener_active)
       .def_prop_ro("transfer_address", &KVCacheManager::transfer_address)
+      .def_prop_ro("peregrine_transfer_address",
+                   &KVCacheManager::peregrine_transfer_address)
       .def_prop_ro("listener_address", &KVCacheManager::listener_address)
 
       .def("notify_for_read", &KVCacheManager::NotifyForRead, nb::arg("req_id"),
@@ -808,28 +828,19 @@ NB_MODULE(_tpu_raiden_torch, m) {
           "get_host_buffer",
           [](WeightSynchronizer& self, size_t layer_idx, size_t shard_idx)
               -> nb::ndarray<uint8_t, nb::pytorch, nb::c_contig> {
-            const uint8_t* ptr = nullptr;
+            xla::Future<absl::Span<uint8_t>> future =
+                self.GetHostBufferWithLocalIndex(layer_idx, shard_idx);
+            absl::Span<uint8_t> host_buffer;
             {
               nb::gil_scoped_release release;
-              absl::StatusOr<const uint8_t*> host_ptr =
-                  self.WaitAndGetHostBufferPtr(layer_idx, shard_idx);
-              if (!host_ptr.ok()) {
-                throw std::runtime_error(
-                    absl::StrCat("WeightSynchronizer get_host_buffer failed: ",
-                                 host_ptr.status().message()));
-              }
-              ptr = *host_ptr;
-            }
-            size_t size = self.GetHostBufferSize(layer_idx, shard_idx);
-            if (size == 0) {
-              size = self.slice_byte_size() + 256 * 1024;
+              host_buffer = xla::ValueOrThrow(std::move(future).Await());
             }
             // The tensor aliases staging memory owned by `self`, its owner.
             // nanobind drops it under the GIL on whichever thread frees the
             // storage, and leaks it once the interpreter cannot be entered.
-            size_t shape[1] = {size};
+            size_t shape[1] = {host_buffer.size()};
             return nb::ndarray<uint8_t, nb::pytorch, nb::c_contig>(
-                const_cast<uint8_t*>(ptr), 1, shape, nb::find(&self));
+                host_buffer.data(), 1, shape, nb::find(&self));
           },
           nb::arg("layer_idx") = 0, nb::arg("shard_idx") = 0)
       .def_prop_ro("local_port", &WeightSynchronizer::local_port)
@@ -1325,10 +1336,12 @@ NB_MODULE(_tpu_raiden_torch, m) {
              std::optional<int64_t> page_tokens,
              std::optional<int32_t> transfer_parallelism,
              std::optional<int32_t> transfer_rank, bool has_variables,
-             const std::vector<nb::bytes>& variables) {
+             const std::vector<nb::bytes>& variables,
+             const std::vector<std::string>& peregrine_endpoints) {
             tpu_raiden::kv_cache::reshard::RegisterWorkUnitArgs args;
             args.unit = ::tpu_raiden::kv_cache::reshardpb2::UnitOf(unit);
             args.shards = shards;
+            args.peregrine_endpoints = peregrine_endpoints;
             args.control_plane_rpc_address = control_plane_rpc_address;
             args.mesh_shape = mesh_shape;
             args.layout = layout;
@@ -1532,4 +1545,10 @@ NB_MODULE(_tpu_raiden_torch, m) {
   nb::module_ fault_injection = m.def_submodule(
       "fault_injection", "Fault and latency injection control for raiden.");
   tpu_raiden::BindFaultInjection(fault_injection);
+
+  // TPU buffer provider for Mooncake TENT. Mounted here, like raw_transfer, so
+  // the wheel needs no second torch-linked .so.
+  nb::module_ mooncake_provider = m.def_submodule(
+      "mooncake_provider", "TPU buffer provider for Mooncake TENT.");
+  ::raiden::mooncake::BindMooncakeProvider(mooncake_provider);
 }

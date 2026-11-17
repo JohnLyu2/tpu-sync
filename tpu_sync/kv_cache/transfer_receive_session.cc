@@ -19,10 +19,8 @@
 #include <chrono>  // NOLINT(build/c++11)
 #include <cstddef>
 #include <cstdint>
-#include <deque>
 #include <exception>
 #include <memory>
-#include <numeric>
 #include <optional>
 #include <ratio>  // NOLINT(build/c++11)
 #include <stdexcept>
@@ -31,7 +29,6 @@
 #include <vector>
 
 #include "absl/base/nullability.h"
-#include "absl/base/thread_annotations.h"
 #include "absl/cleanup/cleanup.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
@@ -43,7 +40,6 @@
 #include "absl/strings/str_join.h"
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
-#include "absl/time/clock.h"
 #include "absl/time/time.h"
 #include "absl/types/span.h"
 #include "xla/tsl/concurrency/future.h"
@@ -80,88 +76,7 @@ void RecordTransferDuration(double duration_ms) {
       telemetry::metric_names::kTransferDurationMs, {}, duration_ms);
 }
 
-absl::Time ToAbslDeadline(std::chrono::steady_clock::time_point deadline) {
-  const auto remaining = std::max(std::chrono::steady_clock::duration::zero(),
-                                  deadline - std::chrono::steady_clock::now());
-  return absl::Now() + absl::FromChrono(remaining);
-}
-
 }  // namespace
-
-StagingLayerManager::StagingLayerManager(size_t num_slots) : free_(num_slots) {
-  std::iota(free_.begin(), free_.end(), 0);
-}
-
-absl::StatusOr<size_t> StagingLayerManager::Acquire(
-    size_t unit, std::chrono::steady_clock::time_point deadline,
-    const std::atomic<bool>* cancelled) {
-  absl::MutexLock lock(mu_);
-  if (free_.empty() && leases_.empty()) {
-    return absl::FailedPreconditionError("StagingLayerManager has no slots");
-  }
-  auto ready = [&]() ABSL_SHARED_LOCKS_REQUIRED(mu_) {
-    return shutdown_ ||
-           (cancelled != nullptr &&
-            cancelled->load(std::memory_order_relaxed)) ||
-           leases_.contains(unit) || !free_.empty();
-  };
-  if (!mu_.AwaitWithDeadline(absl::Condition(&ready),
-                             ToAbslDeadline(deadline))) {
-    return absl::DeadlineExceededError(absl::StrCat(
-        "Timed out waiting for a free staging slot for unit ", unit));
-  }
-  if (shutdown_ ||
-      (cancelled != nullptr && cancelled->load(std::memory_order_relaxed))) {
-    return absl::CancelledError("StagingLayerManager is shutting down");
-  }
-  if (auto it = leases_.find(unit); it != leases_.end()) {
-    return it->second;
-  }
-  const size_t slot = free_.front();
-  free_.pop_front();
-  leases_.emplace(unit, slot);
-  return slot;
-}
-
-std::optional<size_t> StagingLayerManager::Lookup(size_t unit) const {
-  absl::MutexLock lock(mu_);
-  auto it = leases_.find(unit);
-  if (it == leases_.end()) {
-    return std::nullopt;
-  }
-  return it->second;
-}
-
-std::optional<size_t> StagingLayerManager::Release(size_t unit) {
-  absl::MutexLock lock(mu_);
-  auto it = leases_.find(unit);
-  if (it == leases_.end()) {
-    return std::nullopt;
-  }
-  const size_t slot = it->second;
-  leases_.erase(it);
-  free_.push_back(slot);
-  return slot;
-}
-
-void StagingLayerManager::ReleaseAll() {
-  absl::MutexLock lock(mu_);
-  for (const auto& [unit, slot] : leases_) {
-    (void)unit;
-    free_.push_back(slot);
-  }
-  leases_.clear();
-}
-
-void StagingLayerManager::Shutdown() {
-  absl::MutexLock lock(mu_);
-  shutdown_ = true;
-}
-
-size_t StagingLayerManager::num_free() const {
-  absl::MutexLock lock(mu_);
-  return free_.size();
-}
 
 absl::StatusOr<std::shared_ptr<TransferReceiveSession>>
 TransferReceiveSession::Create(
@@ -641,6 +556,8 @@ absl::Status TransferReceiveSession::Start() {
   req_spec.ep_idx = 0;
   req_spec.consumer_data_port =
       static_cast<uint32_t>(manager->local_data_port_);
+  req_spec.consumer_peregrine_port =
+      static_cast<uint32_t>(manager->local_peregrine_port_);
   req_spec.consumer_ips = base_->local_ips();
   req_spec.layer_host_addrs = base_->LayerHostAddrs(uuid_);
 

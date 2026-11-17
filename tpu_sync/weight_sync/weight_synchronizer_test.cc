@@ -120,17 +120,18 @@ TEST_F(WeightSynchronizerTest, PushWeightsCorrectnessE2e) {
 
   // 2. Populate the Trainer source buffer with distinct byte pattern (0xAB)
   // E2E!
-  uint8_t* src_host_ptr = const_cast<uint8_t*>(ws_source->GetHostPointer(0, 0));
-  ASSERT_NE(src_host_ptr, nullptr);
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> src_host_buf,
+                       ws_source->GetHostBuffer(0, 0));
+  uint8_t* src_host_ptr = src_host_buf.data();
   std::memset(src_host_ptr, 0xAB, slice_byte_size_);
 
   // Populate inference servers with zeros baseline
-  uint8_t* dest1_host_ptr =
-      const_cast<uint8_t*>(ws_dest1->GetHostPointer(0, 0));
-  uint8_t* dest2_host_ptr =
-      const_cast<uint8_t*>(ws_dest2->GetHostPointer(0, 0));
-  ASSERT_NE(dest1_host_ptr, nullptr);
-  ASSERT_NE(dest2_host_ptr, nullptr);
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> dest1_host_buf,
+                       ws_dest1->GetHostBuffer(0, 0));
+  uint8_t* dest1_host_ptr = dest1_host_buf.data();
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> dest2_host_buf,
+                       ws_dest2->GetHostBuffer(0, 0));
+  uint8_t* dest2_host_ptr = dest2_host_buf.data();
   std::memset(dest1_host_ptr, 0x00, slice_byte_size_);
   std::memset(dest2_host_ptr, 0x00, slice_byte_size_);
 
@@ -175,18 +176,22 @@ TEST_F(WeightSynchronizerTest, PushWeightsHeterogeneousCorrectness) {
   std::string dest_peer = "localhost:" + std::to_string(*ws_dest->local_port());
 
   // Populate source layers
-  uint8_t* src_l0_ptr = const_cast<uint8_t*>(ws_source->GetHostPointer(0, 0));
-  uint8_t* src_l1_ptr = const_cast<uint8_t*>(ws_source->GetHostPointer(1, 0));
-  ASSERT_NE(src_l0_ptr, nullptr);
-  ASSERT_NE(src_l1_ptr, nullptr);
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> src_l0_buf,
+                       ws_source->GetHostBuffer(0, 0));
+  uint8_t* src_l0_ptr = src_l0_buf.data();
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> src_l1_buf,
+                       ws_source->GetHostBuffer(1, 0));
+  uint8_t* src_l1_ptr = src_l1_buf.data();
   std::memset(src_l0_ptr, 0xAA, slice_byte_sizes[0]);
   std::memset(src_l1_ptr, 0xBB, slice_byte_sizes[1]);
 
   // Populate dest layers with zeros
-  uint8_t* dest_l0_ptr = const_cast<uint8_t*>(ws_dest->GetHostPointer(0, 0));
-  uint8_t* dest_l1_ptr = const_cast<uint8_t*>(ws_dest->GetHostPointer(1, 0));
-  ASSERT_NE(dest_l0_ptr, nullptr);
-  ASSERT_NE(dest_l1_ptr, nullptr);
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> dest_l0_buf,
+                       ws_dest->GetHostBuffer(0, 0));
+  uint8_t* dest_l0_ptr = dest_l0_buf.data();
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> dest_l1_buf,
+                       ws_dest->GetHostBuffer(1, 0));
+  uint8_t* dest_l1_ptr = dest_l1_buf.data();
   std::memset(dest_l0_ptr, 0x00, slice_byte_sizes[0]);
   std::memset(dest_l1_ptr, 0x00, slice_byte_sizes[1]);
 
@@ -249,10 +254,12 @@ TEST_F(WeightSynchronizerTest, PushWeightsReshardedExactBoundary) {
   ASSERT_TRUE(ws_dest->local_port().has_value());
   std::string dest_peer = "localhost:" + std::to_string(*ws_dest->local_port());
 
-  uint8_t* src_host_ptr = const_cast<uint8_t*>(ws_source->GetHostPointer(0, 0));
-  uint8_t* dest_host_ptr = const_cast<uint8_t*>(ws_dest->GetHostPointer(0, 0));
-  ASSERT_NE(src_host_ptr, nullptr);
-  ASSERT_NE(dest_host_ptr, nullptr);
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> src_host_buf,
+                       ws_source->GetHostBuffer(0, 0));
+  uint8_t* src_host_ptr = src_host_buf.data();
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> dest_host_buf,
+                       ws_dest->GetHostBuffer(0, 0));
+  uint8_t* dest_host_ptr = dest_host_buf.data();
   std::memset(src_host_ptr, 0xAB, slice_byte_size);
   std::memset(dest_host_ptr, 0x00, slice_byte_size);
 
@@ -306,14 +313,15 @@ TEST_F(WeightSynchronizerTest, PushWeightsReshardedMultiPeerBroadcast) {
   std::string dest_peer2 =
       "localhost:" + std::to_string(*ws_dest2->local_port());
 
-  uint8_t* src_host_ptr = const_cast<uint8_t*>(ws_source->GetHostPointer(0, 0));
-  uint8_t* dest_host_ptr1 =
-      const_cast<uint8_t*>(ws_dest1->GetHostPointer(0, 0));
-  uint8_t* dest_host_ptr2 =
-      const_cast<uint8_t*>(ws_dest2->GetHostPointer(0, 0));
-  ASSERT_NE(src_host_ptr, nullptr);
-  ASSERT_NE(dest_host_ptr1, nullptr);
-  ASSERT_NE(dest_host_ptr2, nullptr);
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> src_host_buf,
+                       ws_source->GetHostBuffer(0, 0));
+  uint8_t* src_host_ptr = src_host_buf.data();
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> dest_host_buf1,
+                       ws_dest1->GetHostBuffer(0, 0));
+  uint8_t* dest_host_ptr1 = dest_host_buf1.data();
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> dest_host_buf2,
+                       ws_dest2->GetHostBuffer(0, 0));
+  uint8_t* dest_host_ptr2 = dest_host_buf2.data();
   std::memset(src_host_ptr, 0xCD, slice_byte_size);
   std::memset(dest_host_ptr1, 0x00, slice_byte_size);
   std::memset(dest_host_ptr2, 0x00, slice_byte_size);
@@ -373,14 +381,15 @@ TEST_F(WeightSynchronizerTest, PushWeightsReshardedMultiPeerBroadcastStrided) {
   std::string dest_peer2 =
       "localhost:" + std::to_string(*ws_dest2->local_port());
 
-  uint8_t* src_host_ptr = const_cast<uint8_t*>(ws_source->GetHostPointer(0, 0));
-  uint8_t* dest_host_ptr1 =
-      const_cast<uint8_t*>(ws_dest1->GetHostPointer(0, 0));
-  uint8_t* dest_host_ptr2 =
-      const_cast<uint8_t*>(ws_dest2->GetHostPointer(0, 0));
-  ASSERT_NE(src_host_ptr, nullptr);
-  ASSERT_NE(dest_host_ptr1, nullptr);
-  ASSERT_NE(dest_host_ptr2, nullptr);
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> src_host_buf,
+                       ws_source->GetHostBuffer(0, 0));
+  uint8_t* src_host_ptr = src_host_buf.data();
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> dest_host_buf1,
+                       ws_dest1->GetHostBuffer(0, 0));
+  uint8_t* dest_host_ptr1 = dest_host_buf1.data();
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> dest_host_buf2,
+                       ws_dest2->GetHostBuffer(0, 0));
+  uint8_t* dest_host_ptr2 = dest_host_buf2.data();
   std::memset(src_host_ptr, 0xEF, slice_byte_size);
   std::memset(dest_host_ptr1, 0x00, slice_byte_size);
   std::memset(dest_host_ptr2, 0x00, slice_byte_size);
@@ -437,10 +446,12 @@ TEST_F(WeightSynchronizerTest, PushWeightsResharded3DStridedSuccess) {
   ASSERT_TRUE(ws_dest->local_port().has_value());
   std::string dest_peer = "localhost:" + std::to_string(*ws_dest->local_port());
 
-  uint8_t* src_host_ptr = const_cast<uint8_t*>(ws_source->GetHostPointer(0, 0));
-  uint8_t* dest_host_ptr = const_cast<uint8_t*>(ws_dest->GetHostPointer(0, 0));
-  ASSERT_NE(src_host_ptr, nullptr);
-  ASSERT_NE(dest_host_ptr, nullptr);
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> src_host_buf,
+                       ws_source->GetHostBuffer(0, 0));
+  uint8_t* src_host_ptr = src_host_buf.data();
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> dest_host_buf,
+                       ws_dest->GetHostBuffer(0, 0));
+  uint8_t* dest_host_ptr = dest_host_buf.data();
   std::memset(src_host_ptr, 0x00, slice_byte_size);
   std::memset(dest_host_ptr, 0x00, slice_byte_size);
 
@@ -518,10 +529,12 @@ TEST_F(WeightSynchronizerTest, PushWeightsReshardedStridedSuccess) {
   ASSERT_TRUE(ws_dest->local_port().has_value());
   std::string dest_peer = "localhost:" + std::to_string(*ws_dest->local_port());
 
-  uint8_t* src_host_ptr = const_cast<uint8_t*>(ws_source->GetHostPointer(0, 0));
-  uint8_t* dest_host_ptr = const_cast<uint8_t*>(ws_dest->GetHostPointer(0, 0));
-  ASSERT_NE(src_host_ptr, nullptr);
-  ASSERT_NE(dest_host_ptr, nullptr);
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> src_host_buf,
+                       ws_source->GetHostBuffer(0, 0));
+  uint8_t* src_host_ptr = src_host_buf.data();
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> dest_host_buf,
+                       ws_dest->GetHostBuffer(0, 0));
+  uint8_t* dest_host_ptr = dest_host_buf.data();
 
   for (size_t i = 0; i < total_payload; ++i) {
     src_host_ptr[i] = static_cast<uint8_t>((i * 7 + 1) & 0xFF);
@@ -584,10 +597,12 @@ TEST_F(WeightSynchronizerTest, PushWeightsReshardedZeroBytes) {
   ASSERT_TRUE(ws_dest->local_port().has_value());
   std::string dest_peer = "localhost:" + std::to_string(*ws_dest->local_port());
 
-  uint8_t* src_host_ptr = const_cast<uint8_t*>(ws_source->GetHostPointer(0, 0));
-  uint8_t* dest_host_ptr = const_cast<uint8_t*>(ws_dest->GetHostPointer(0, 0));
-  ASSERT_NE(src_host_ptr, nullptr);
-  ASSERT_NE(dest_host_ptr, nullptr);
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> src_host_buf,
+                       ws_source->GetHostBuffer(0, 0));
+  uint8_t* src_host_ptr = src_host_buf.data();
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> dest_host_buf,
+                       ws_dest->GetHostBuffer(0, 0));
+  uint8_t* dest_host_ptr = dest_host_buf.data();
   std::memset(src_host_ptr, 0xAB, slice_byte_size);
   std::memset(dest_host_ptr, 0x00, slice_byte_size);
 
@@ -783,13 +798,15 @@ TEST_F(WeightSynchronizerTest, PushWeightsReshardedFallbackByNameSuccess) {
   std::string dest_peer = "localhost:" + std::to_string(*ws_dest->local_port());
 
   // Populate source layer_B (index 1) with 0xAB
-  uint8_t* src_l1_ptr = const_cast<uint8_t*>(ws_source->GetHostPointer(1, 0));
-  ASSERT_NE(src_l1_ptr, nullptr);
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> src_l1_buf,
+                       ws_source->GetHostBuffer(1, 0));
+  uint8_t* src_l1_ptr = src_l1_buf.data();
   std::memset(src_l1_ptr, 0xAB, slice_byte_sizes[1]);
 
   // Populate dest layer_B with zeros
-  uint8_t* dest_l1_ptr = const_cast<uint8_t*>(ws_dest->GetHostPointer(1, 0));
-  ASSERT_NE(dest_l1_ptr, nullptr);
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> dest_l1_buf,
+                       ws_dest->GetHostBuffer(1, 0));
+  uint8_t* dest_l1_ptr = dest_l1_buf.data();
   std::memset(dest_l1_ptr, 0x00, slice_byte_sizes[1]);
 
   tpu_sync::rpc::StartTransferRequest request;
@@ -923,12 +940,14 @@ TEST_F(WeightSynchronizerTest, PushWeightsReshardedSkipD2h) {
   ASSERT_TRUE(ws_dest->local_port().has_value());
   std::string dest_peer = "localhost:" + std::to_string(*ws_dest->local_port());
 
-  uint8_t* src_host_ptr = const_cast<uint8_t*>(ws_source->GetHostPointer(0, 0));
-  ASSERT_NE(src_host_ptr, nullptr);
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> src_host_buf,
+                       ws_source->GetHostBuffer(0, 0));
+  uint8_t* src_host_ptr = src_host_buf.data();
   std::memset(src_host_ptr, 0xAA, slice_byte_size);
 
-  uint8_t* dest_host_ptr = const_cast<uint8_t*>(ws_dest->GetHostPointer(0, 0));
-  ASSERT_NE(dest_host_ptr, nullptr);
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> dest_host_buf,
+                       ws_dest->GetHostBuffer(0, 0));
+  uint8_t* dest_host_ptr = dest_host_buf.data();
   std::memset(dest_host_ptr, 0x00, slice_byte_size);
 
   tpu_sync::rpc::StartTransferRequest request;
@@ -987,10 +1006,12 @@ TEST_F(WeightSynchronizerTest, PushWeightsReshardedMultiLayerPipelineGrouped) {
 
   for (size_t l = 0; l < num_layers; ++l) {
     for (size_t s = 0; s < num_shards; ++s) {
-      uint8_t* src_ptr = const_cast<uint8_t*>(ws_source->GetHostPointer(l, s));
-      uint8_t* dst_ptr = const_cast<uint8_t*>(ws_dest->GetHostPointer(l, s));
-      ASSERT_NE(src_ptr, nullptr);
-      ASSERT_NE(dst_ptr, nullptr);
+      TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> src_buf,
+                           ws_source->GetHostBuffer(l, s));
+      uint8_t* src_ptr = src_buf.data();
+      TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> dst_buf,
+                           ws_dest->GetHostBuffer(l, s));
+      uint8_t* dst_ptr = dst_buf.data();
       std::memset(src_ptr, static_cast<int>(l * 16 + s + 1), slice_byte_size);
       std::memset(dst_ptr, 0x00, slice_byte_size);
     }
@@ -1026,7 +1047,9 @@ TEST_F(WeightSynchronizerTest, PushWeightsReshardedMultiLayerPipelineGrouped) {
 
   for (size_t l = 0; l < num_layers; ++l) {
     for (size_t s = 0; s < num_shards; ++s) {
-      uint8_t* dst_ptr = const_cast<uint8_t*>(ws_dest->GetHostPointer(l, s));
+      TF_ASSERT_OK_AND_ASSIGN(absl::Span<const uint8_t> dst_buf,
+                           ws_dest->GetHostBuffer(l, s));
+      const uint8_t* dst_ptr = dst_buf.data();
       uint8_t expected_val = static_cast<uint8_t>(l * 16 + s + 1);
       for (size_t b = 0; b < slice_byte_size; ++b) {
         EXPECT_EQ(dst_ptr[b], expected_val)
@@ -1038,8 +1061,9 @@ TEST_F(WeightSynchronizerTest, PushWeightsReshardedMultiLayerPipelineGrouped) {
   // Test 2: Pipeline group size = 1 (layer-by-layer)
   for (size_t l = 0; l < num_layers; ++l) {
     for (size_t s = 0; s < num_shards; ++s) {
-      std::memset(const_cast<uint8_t*>(ws_dest->GetHostPointer(l, s)), 0x00,
-                  slice_byte_size);
+      TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> dst_buf,
+                           ws_dest->GetHostBuffer(l, s));
+      std::memset(dst_buf.data(), 0x00, slice_byte_size);
     }
   }
   ws_source->SetPipelineGroupSize(1);
@@ -1053,7 +1077,9 @@ TEST_F(WeightSynchronizerTest, PushWeightsReshardedMultiLayerPipelineGrouped) {
 
   for (size_t l = 0; l < num_layers; ++l) {
     for (size_t s = 0; s < num_shards; ++s) {
-      uint8_t* dst_ptr = const_cast<uint8_t*>(ws_dest->GetHostPointer(l, s));
+      TF_ASSERT_OK_AND_ASSIGN(absl::Span<const uint8_t> dst_buf,
+                           ws_dest->GetHostBuffer(l, s));
+      const uint8_t* dst_ptr = dst_buf.data();
       uint8_t expected_val = static_cast<uint8_t>(l * 16 + s + 1);
       for (size_t b = 0; b < slice_byte_size; ++b) {
         EXPECT_EQ(dst_ptr[b], expected_val)
@@ -1065,8 +1091,9 @@ TEST_F(WeightSynchronizerTest, PushWeightsReshardedMultiLayerPipelineGrouped) {
   // Test 3: Pipeline group size = 0 (all layers in 1 group)
   for (size_t l = 0; l < num_layers; ++l) {
     for (size_t s = 0; s < num_shards; ++s) {
-      std::memset(const_cast<uint8_t*>(ws_dest->GetHostPointer(l, s)), 0x00,
-                  slice_byte_size);
+      TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> dst_buf,
+                           ws_dest->GetHostBuffer(l, s));
+      std::memset(dst_buf.data(), 0x00, slice_byte_size);
     }
   }
   ws_source->SetPipelineGroupSize(0);
@@ -1080,7 +1107,9 @@ TEST_F(WeightSynchronizerTest, PushWeightsReshardedMultiLayerPipelineGrouped) {
 
   for (size_t l = 0; l < num_layers; ++l) {
     for (size_t s = 0; s < num_shards; ++s) {
-      uint8_t* dst_ptr = const_cast<uint8_t*>(ws_dest->GetHostPointer(l, s));
+      TF_ASSERT_OK_AND_ASSIGN(absl::Span<const uint8_t> dst_buf,
+                           ws_dest->GetHostBuffer(l, s));
+      const uint8_t* dst_ptr = dst_buf.data();
       uint8_t expected_val = static_cast<uint8_t>(l * 16 + s + 1);
       for (size_t b = 0; b < slice_byte_size; ++b) {
         EXPECT_EQ(dst_ptr[b], expected_val)
@@ -1092,8 +1121,9 @@ TEST_F(WeightSynchronizerTest, PushWeightsReshardedMultiLayerPipelineGrouped) {
   // Test 4: Pipeline group size configured via environment variable
   for (size_t l = 0; l < num_layers; ++l) {
     for (size_t s = 0; s < num_shards; ++s) {
-      std::memset(const_cast<uint8_t*>(ws_dest->GetHostPointer(l, s)), 0x00,
-                  slice_byte_size);
+      TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> dst_buf,
+                           ws_dest->GetHostBuffer(l, s));
+      std::memset(dst_buf.data(), 0x00, slice_byte_size);
     }
   }
   ws_source->SetPipelineGroupSize(std::nullopt);
@@ -1109,7 +1139,9 @@ TEST_F(WeightSynchronizerTest, PushWeightsReshardedMultiLayerPipelineGrouped) {
 
   for (size_t l = 0; l < num_layers; ++l) {
     for (size_t s = 0; s < num_shards; ++s) {
-      uint8_t* dst_ptr = const_cast<uint8_t*>(ws_dest->GetHostPointer(l, s));
+      TF_ASSERT_OK_AND_ASSIGN(absl::Span<const uint8_t> dst_buf,
+                           ws_dest->GetHostBuffer(l, s));
+      const uint8_t* dst_ptr = dst_buf.data();
       uint8_t expected_val = static_cast<uint8_t>(l * 16 + s + 1);
       for (size_t b = 0; b < slice_byte_size; ++b) {
         EXPECT_EQ(dst_ptr[b], expected_val)
@@ -1464,8 +1496,9 @@ TEST_F(WeightSynchronizerTest, TilingSkipScenarios) {
     auto src_ws = runner.CreateWS(xla::PrimitiveType::F32, {8, 8}, layout,
                                   src_device_placeholder);
 
-    float* src_host = reinterpret_cast<float*>(
-        const_cast<uint8_t*>(src_ws.ws->GetHostPointer(0, 0)));
+    TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> src_host_buf,
+                         src_ws.ws->GetHostBuffer(0, 0));
+    float* src_host = reinterpret_cast<float*>(src_host_buf.data());
     for (int i = 0; i < 64; ++i) {
       src_host[i] = static_cast<float>(i);
     }
@@ -1570,8 +1603,9 @@ TEST_F(WeightSynchronizerTest, TilingActiveByDefault) {
     auto src_ws = runner.CreateWS(xla::PrimitiveType::F32, {8, 8}, layout,
                                   src_device_placeholder);
 
-    float* src_host = reinterpret_cast<float*>(
-        const_cast<uint8_t*>(src_ws.ws->GetHostPointer(0, 0)));
+    TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> src_host_buf,
+                         src_ws.ws->GetHostBuffer(0, 0));
+    float* src_host = reinterpret_cast<float*>(src_host_buf.data());
     for (int i = 0; i < 64; ++i) {
       src_host[i] = static_cast<float>(i);
     }
@@ -1647,8 +1681,9 @@ TEST_F(WeightSynchronizerTest, H2dTilesAllShardsAndLayersConcurrently) {
   };
   for (int l = 0; l < kNumLayers; ++l) {
     for (int s = 0; s < kNumShards; ++s) {
-      float* host = reinterpret_cast<float*>(ws->GetHostPointer(l, s));
-      ASSERT_NE(host, nullptr);
+      TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> host_buf,
+                           ws->GetHostBuffer(l, s));
+      float* host = reinterpret_cast<float*>(host_buf.data());
       for (int i = 0; i < kElems; ++i) host[i] = value_at(l, s, i);
     }
   }
@@ -1741,8 +1776,9 @@ TEST_F(WeightSynchronizerTest, LazyTiledBufferAllocationSavesMemory) {
   // allocation saves memory)
   EXPECT_EQ(src_ws.ws->GetTiledPointer(0, 0), nullptr);
 
-  float* src_host = reinterpret_cast<float*>(
-      const_cast<uint8_t*>(src_ws.ws->GetHostPointer(0, 0)));
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> src_host_buf,
+                       src_ws.ws->GetHostBuffer(0, 0));
+  float* src_host = reinterpret_cast<float*>(src_host_buf.data());
   for (int i = 0; i < 64; ++i) {
     src_host[i] = static_cast<float>(i);
   }
@@ -1837,8 +1873,9 @@ TEST_F(WeightSynchronizerTest, OneDimensionalTiledTensorH2dAndD2hRoundtrip) {
   auto ws_wrap = runner.CreateWS(xla::PrimitiveType::F32, {64}, layout,
                                  device_placeholder);
 
-  float* host_ptr = reinterpret_cast<float*>(
-      const_cast<uint8_t*>(ws_wrap.ws->GetHostPointer(0, 0)));
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> host_buf,
+                       ws_wrap.ws->GetHostBuffer(0, 0));
+  float* host_ptr = reinterpret_cast<float*>(host_buf.data());
   for (int i = 0; i < 64; ++i) {
     host_ptr[i] = static_cast<float>(i + 1);
   }
@@ -1913,7 +1950,8 @@ TEST_F(WeightSynchronizerTest, DeferredH2dTilesHostBufferOnDataReceived) {
           /*listener_port=*/std::nullopt, /*bind_ip=*/std::nullopt,
           /*layer_names=*/std::vector<std::string>{}, /*auto_h2d=*/false));
 
-  float* host = reinterpret_cast<float*>(ws->GetHostPointer(0, 0));
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> host_buf, ws->GetHostBuffer(0, 0));
+  float* host = reinterpret_cast<float*>(host_buf.data());
   for (int i = 0; i < 64; ++i) {
     host[i] = static_cast<float>(i);
   }
@@ -1976,7 +2014,8 @@ TEST_F(WeightSynchronizerTest, H2dTracksPerLayerHostLayout) {
           /*listener_port=*/std::nullopt, /*bind_ip=*/std::nullopt,
           /*layer_names=*/std::vector<std::string>{}, /*auto_h2d=*/false));
 
-  float* host = reinterpret_cast<float*>(ws->GetHostPointer(0, 0));
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> host_buf, ws->GetHostBuffer(0, 0));
+  float* host = reinterpret_cast<float*>(host_buf.data());
   for (int i = 0; i < 64; ++i) {
     host[i] = static_cast<float>(i);
   }
@@ -2086,7 +2125,8 @@ TEST_F(WeightSynchronizerTest, DeferredReceiverKeepsHostBufferLogical) {
             /*listener_port=*/std::nullopt, /*bind_ip=*/std::nullopt,
             /*layer_names=*/std::vector<std::string>{}, auto_h2d));
 
-    float* host = reinterpret_cast<float*>(ws->GetHostPointer(0, 0));
+    TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> host_buf, ws->GetHostBuffer(0, 0));
+    float* host = reinterpret_cast<float*>(host_buf.data());
     for (int i = 0; i < 64; ++i) {
       host[i] = static_cast<float>(i);
     }
@@ -2163,7 +2203,9 @@ TEST_F(WeightSynchronizerTest, AutoH2dWaitsForEveryShardOfBlockPush) {
           /*listener_port=*/std::nullopt, /*bind_ip=*/std::nullopt,
           /*layer_names=*/std::vector<std::string>{}, /*auto_h2d=*/true));
   for (int sh = 0; sh < kShards; ++sh) {
-    float* host = reinterpret_cast<float*>(ws->GetHostPointer(0, sh));
+    TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> host_buf,
+                         ws->GetHostBuffer(0, sh));
+    float* host = reinterpret_cast<float*>(host_buf.data());
     for (int i = 0; i < 64; ++i) {
       host[i] = static_cast<float>(i);
     }
@@ -2287,7 +2329,8 @@ TEST_F(WeightSynchronizerTest, H2dWaitsForArmedInPlaceTiling) {
           /*listener_port=*/std::nullopt, /*bind_ip=*/std::nullopt,
           /*layer_names=*/std::vector<std::string>{}, /*auto_h2d=*/false));
 
-  float* host = reinterpret_cast<float*>(ws->GetHostPointer(0, 0));
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> host_buf, ws->GetHostBuffer(0, 0));
+  float* host = reinterpret_cast<float*>(host_buf.data());
   for (int i = 0; i < 64; ++i) {
     host[i] = static_cast<float>(i);
   }
@@ -2468,7 +2511,8 @@ TEST_F(WeightSynchronizerTest, PreTiledReceiverCopiesHostBufferAsIs) {
             /*layer_names=*/std::vector<std::string>{}, auto_h2d));
 
     // The bytes as relayed: already in device layout.
-    float* host = reinterpret_cast<float*>(ws->GetHostPointer(0, 0));
+    TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> host_buf, ws->GetHostBuffer(0, 0));
+    float* host = reinterpret_cast<float*>(host_buf.data());
     for (int i = 0; i < 64; ++i) {
       host[i] = static_cast<float>(i);
     }
@@ -2548,10 +2592,12 @@ TEST_F(WeightSynchronizerTest, PreTiledPushSendsWholeShardAfterTiling) {
   const std::string relay_peer =
       absl::StrCat("localhost:", *ws_relay->local_port());
 
-  uint8_t* seed_host = ws_seed->GetHostPointer(0, 0);
-  uint8_t* relay_host = ws_relay->GetHostPointer(0, 0);
-  ASSERT_NE(seed_host, nullptr);
-  ASSERT_NE(relay_host, nullptr);
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> seed_buf,
+                       ws_seed->GetHostBuffer(0, 0));
+  uint8_t* seed_host = seed_buf.data();
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> relay_buf,
+                       ws_relay->GetHostBuffer(0, 0));
+  uint8_t* relay_host = relay_buf.data();
   std::memset(seed_host, 0xAB, kSliceBytes);
   std::memset(relay_host, 0x00, kSliceBytes);
 
@@ -2597,7 +2643,7 @@ TEST_F(WeightSynchronizerTest, PreTiledPushSendsWholeShardAfterTiling) {
   ws_relay->ForgetPushProgress(kUuid);
 }
 
-TEST_F(WeightSynchronizerTest, GetHostPointerAndSizeNonContiguousGlobalShards) {
+TEST_F(WeightSynchronizerTest, GetHostBufferNonContiguousGlobalShards) {
   const size_t num_layers = 2;
   const size_t num_shards = 4;
   const size_t slice_size = 1024;
@@ -2606,26 +2652,49 @@ TEST_F(WeightSynchronizerTest, GetHostPointerAndSizeNonContiguousGlobalShards) {
                               num_layers, num_shards, slice_size,
                               /*local_port=*/0, /*host_blocks_to_allocate=*/1));
 
+  // Assign distinct per-slot byte sizes so wrong-slot or wrong-layer
+  // resolution fails on `.size()` as well as `.data()`.
+  std::vector<const uint8_t*> slot_ptrs;
+  std::vector<size_t> slot_sizes;
+  for (size_t l = 0; l < num_layers; ++l) {
+    for (size_t s = 0; s < num_shards; ++s) {
+      TF_ASSERT_OK_AND_ASSIGN(
+          absl::Span<const uint8_t> slot_buf,
+          std::as_const(*ws).GetHostBufferWithLocalIndex(l, s).Await());
+      slot_ptrs.push_back(slot_buf.data());
+      slot_sizes.push_back((l * num_shards + s + 1) * 128);
+    }
+  }
+  ws->SetExternalHostPointers(slot_ptrs, slot_sizes);
+
   // Configure non-contiguous global shards, e.g., NUMA node 0 managing shards
   // {0, 2, 4, 6}
   ws->SetGlobalShardIndices({0, 2, 4, 6});
 
-  // Check that GetHostPointer correctly maps global shard indices to internal
+  // Check that GetHostBuffer correctly maps global shard indices to internal
   // slots 0, 1, 2, 3
-  uint8_t* ptr_shard0 = ws->GetHostPointer(0, 0);
-  uint8_t* ptr_shard2 = ws->GetHostPointer(0, 2);
-  uint8_t* ptr_shard4 = ws->GetHostPointer(0, 4);
-  uint8_t* ptr_shard6 = ws->GetHostPointer(0, 6);
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> shard0_buf, ws->GetHostBuffer(0, 0));
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> shard2_buf, ws->GetHostBuffer(0, 2));
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> shard4_buf, ws->GetHostBuffer(0, 4));
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> shard6_buf, ws->GetHostBuffer(0, 6));
+  uint8_t* ptr_shard0 = shard0_buf.data();
+  uint8_t* ptr_shard2 = shard2_buf.data();
+  uint8_t* ptr_shard4 = shard4_buf.data();
+  uint8_t* ptr_shard6 = shard6_buf.data();
 
-  ASSERT_NE(ptr_shard0, nullptr);
-  ASSERT_NE(ptr_shard2, nullptr);
-  ASSERT_NE(ptr_shard4, nullptr);
-  ASSERT_NE(ptr_shard6, nullptr);
-
-  EXPECT_EQ(ptr_shard0, const_cast<uint8_t*>(ws->GetHostBufferPtr(0, 0)));
-  EXPECT_EQ(ptr_shard2, const_cast<uint8_t*>(ws->GetHostBufferPtr(0, 1)));
-  EXPECT_EQ(ptr_shard4, const_cast<uint8_t*>(ws->GetHostBufferPtr(0, 2)));
-  EXPECT_EQ(ptr_shard6, const_cast<uint8_t*>(ws->GetHostBufferPtr(0, 3)));
+  const WeightSynchronizerBase* const_ws = ws.get();
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<const uint8_t> local0,
+                       const_ws->GetHostBufferWithLocalIndex(0, 0).Await());
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<const uint8_t> local1,
+                       const_ws->GetHostBufferWithLocalIndex(0, 1).Await());
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<const uint8_t> local2,
+                       const_ws->GetHostBufferWithLocalIndex(0, 2).Await());
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<const uint8_t> local3,
+                       const_ws->GetHostBufferWithLocalIndex(0, 3).Await());
+  EXPECT_EQ(ptr_shard0, local0.data());
+  EXPECT_EQ(ptr_shard2, local1.data());
+  EXPECT_EQ(ptr_shard4, local2.data());
+  EXPECT_EQ(ptr_shard6, local3.data());
 
   // Ensure all 4 resolved pointers are distinct
   EXPECT_NE(ptr_shard0, ptr_shard2);
@@ -2635,34 +2704,43 @@ TEST_F(WeightSynchronizerTest, GetHostPointerAndSizeNonContiguousGlobalShards) {
   EXPECT_NE(ptr_shard2, ptr_shard6);
   EXPECT_NE(ptr_shard4, ptr_shard6);
 
-  // Check sizes
-  EXPECT_EQ(ws->GetHostSize(0, 0), slice_size);
-  EXPECT_EQ(ws->GetHostSize(0, 2), slice_size);
-  EXPECT_EQ(ws->GetHostSize(0, 4), slice_size);
-  EXPECT_EQ(ws->GetHostSize(0, 6), slice_size);
+  // Check distinct per-slot sizes
+  EXPECT_EQ(shard0_buf.size(), 128);
+  EXPECT_EQ(shard2_buf.size(), 256);
+  EXPECT_EQ(shard4_buf.size(), 384);
+  EXPECT_EQ(shard6_buf.size(), 512);
 
   // Const overloads
-  const auto* const_ws = ws.get();
-  EXPECT_EQ(const_ws->GetHostPointer(0, 0), ws->GetHostBufferPtr(0, 0));
-  EXPECT_EQ(const_ws->GetHostPointer(0, 2), ws->GetHostBufferPtr(0, 1));
-  EXPECT_EQ(const_ws->GetHostPointer(0, 4), ws->GetHostBufferPtr(0, 2));
-  EXPECT_EQ(const_ws->GetHostPointer(0, 6), ws->GetHostBufferPtr(0, 3));
-  EXPECT_EQ(const_ws->GetHostSize(0, 0), slice_size);
-  EXPECT_EQ(const_ws->GetHostSize(0, 2), slice_size);
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<const uint8_t> const_shard0_buf,
+                       const_ws->GetHostBuffer(0, 0));
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<const uint8_t> const_shard2_buf,
+                       const_ws->GetHostBuffer(0, 2));
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<const uint8_t> const_shard4_buf,
+                       const_ws->GetHostBuffer(0, 4));
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<const uint8_t> const_shard6_buf,
+                       const_ws->GetHostBuffer(0, 6));
+  EXPECT_EQ(const_shard0_buf.data(), local0.data());
+  EXPECT_EQ(const_shard2_buf.data(), local1.data());
+  EXPECT_EQ(const_shard4_buf.data(), local2.data());
+  EXPECT_EQ(const_shard6_buf.data(), local3.data());
+  EXPECT_EQ(const_shard0_buf.size(), 128);
+  EXPECT_EQ(const_shard2_buf.size(), 256);
+  EXPECT_EQ(const_shard4_buf.size(), 384);
+  EXPECT_EQ(const_shard6_buf.size(), 512);
 
   // Verify memory writes do not collide
-  std::memset(ptr_shard0, 0x11, slice_size);
-  std::memset(ptr_shard2, 0x22, slice_size);
-  std::memset(ptr_shard4, 0x33, slice_size);
-  std::memset(ptr_shard6, 0x44, slice_size);
+  std::memset(ptr_shard0, 0x11, shard0_buf.size());
+  std::memset(ptr_shard2, 0x22, shard2_buf.size());
+  std::memset(ptr_shard4, 0x33, shard4_buf.size());
+  std::memset(ptr_shard6, 0x44, shard6_buf.size());
 
-  EXPECT_EQ(ws->GetHostBufferPtr(0, 0)[0], 0x11);
-  EXPECT_EQ(ws->GetHostBufferPtr(0, 1)[0], 0x22);
-  EXPECT_EQ(ws->GetHostBufferPtr(0, 2)[0], 0x33);
-  EXPECT_EQ(ws->GetHostBufferPtr(0, 3)[0], 0x44);
+  EXPECT_EQ(local0[0], 0x11);
+  EXPECT_EQ(local1[0], 0x22);
+  EXPECT_EQ(local2[0], 0x33);
+  EXPECT_EQ(local3[0], 0x44);
 }
 
-TEST_F(WeightSynchronizerTest, GetHostPointerAndSizeLocalAndGlobalIndices) {
+TEST_F(WeightSynchronizerTest, GetHostBufferLocalAndGlobalIndices) {
   const size_t num_layers = 2;
   const size_t num_shards = 4;
   const size_t slice_size = 1024;
@@ -2671,6 +2749,21 @@ TEST_F(WeightSynchronizerTest, GetHostPointerAndSizeLocalAndGlobalIndices) {
                               num_layers, num_shards, slice_size,
                               /*local_port=*/0, /*host_blocks_to_allocate=*/1));
 
+  // Assign distinct per-slot byte sizes so wrong-slot or wrong-layer
+  // resolution fails on `.size()` as well as `.data()`.
+  std::vector<const uint8_t*> slot_ptrs;
+  std::vector<size_t> slot_sizes;
+  for (size_t l = 0; l < num_layers; ++l) {
+    for (size_t s = 0; s < num_shards; ++s) {
+      TF_ASSERT_OK_AND_ASSIGN(
+          absl::Span<const uint8_t> slot_buf,
+          std::as_const(*ws).GetHostBufferWithLocalIndex(l, s).Await());
+      slot_ptrs.push_back(slot_buf.data());
+      slot_sizes.push_back((l * num_shards + s + 1) * 128);
+    }
+  }
+  ws->SetExternalHostPointers(slot_ptrs, slot_sizes);
+
   // Configure non-contiguous global shards, e.g., Host 1 managing global shards
   // {2, 3, 6, 7} with local slots {0, 1, 2, 3}.
   ws->SetGlobalShardIndices({2, 3, 6, 7});
@@ -2678,34 +2771,54 @@ TEST_F(WeightSynchronizerTest, GetHostPointerAndSizeLocalAndGlobalIndices) {
 
   // Local slot indices should map directly to internal slots 0, 1, 2, 3
   // without being falsely remapped by global shard indices {2, 3, 6, 7}.
-  uint8_t* ptr_slot0 = ws->GetHostPointer(0, 0);
-  uint8_t* ptr_slot1 = ws->GetHostPointer(0, 1);
-  uint8_t* ptr_slot2 = ws->GetHostPointer(0, 2);
-  uint8_t* ptr_slot3 = ws->GetHostPointer(0, 3);
-
-  ASSERT_NE(ptr_slot0, nullptr);
-  ASSERT_NE(ptr_slot1, nullptr);
-  ASSERT_NE(ptr_slot2, nullptr);
-  ASSERT_NE(ptr_slot3, nullptr);
-
-  EXPECT_EQ(ptr_slot0, const_cast<uint8_t*>(ws->GetHostBufferPtr(0, 0)));
-  EXPECT_EQ(ptr_slot1, const_cast<uint8_t*>(ws->GetHostBufferPtr(0, 1)));
-  EXPECT_EQ(ptr_slot2, const_cast<uint8_t*>(ws->GetHostBufferPtr(0, 2)));
-  EXPECT_EQ(ptr_slot3, const_cast<uint8_t*>(ws->GetHostBufferPtr(0, 3)));
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> slot0_buf, ws->GetHostBuffer(0, 0));
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> slot1_buf, ws->GetHostBuffer(0, 1));
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> slot2_buf, ws->GetHostBuffer(0, 2));
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> slot3_buf, ws->GetHostBuffer(0, 3));
+  const WeightSynchronizerBase* const_ws = ws.get();
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<const uint8_t> raw0,
+                       const_ws->GetHostBufferWithLocalIndex(0, 0).Await());
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<const uint8_t> raw1,
+                       const_ws->GetHostBufferWithLocalIndex(0, 1).Await());
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<const uint8_t> raw2,
+                       const_ws->GetHostBufferWithLocalIndex(0, 2).Await());
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<const uint8_t> raw3,
+                       const_ws->GetHostBufferWithLocalIndex(0, 3).Await());
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<const uint8_t> raw1_2,
+                       const_ws->GetHostBufferWithLocalIndex(1, 2).Await());
+  EXPECT_EQ(slot0_buf.data(), raw0.data());
+  EXPECT_EQ(slot1_buf.data(), raw1.data());
+  EXPECT_EQ(slot2_buf.data(), raw2.data());
+  EXPECT_EQ(slot3_buf.data(), raw3.data());
+  EXPECT_EQ(slot0_buf.size(), 128);
+  EXPECT_EQ(slot1_buf.size(), 256);
+  EXPECT_EQ(slot2_buf.size(), 384);
+  EXPECT_EQ(slot3_buf.size(), 512);
 
   // Global shard indices not matching local slots (e.g. 6 and 7) should still
   // map to their corresponding internal slots (slots 2 and 3).
-  uint8_t* ptr_global6 = ws->GetHostPointer(0, 6);
-  uint8_t* ptr_global7 = ws->GetHostPointer(0, 7);
-  EXPECT_EQ(ptr_global6, const_cast<uint8_t*>(ws->GetHostBufferPtr(0, 2)));
-  EXPECT_EQ(ptr_global7, const_cast<uint8_t*>(ws->GetHostBufferPtr(0, 3)));
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> global6_buf,
+                       ws->GetHostBuffer(0, 6));
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> global7_buf,
+                       ws->GetHostBuffer(0, 7));
+  EXPECT_EQ(global6_buf.data(), raw2.data());
+  EXPECT_EQ(global7_buf.data(), raw3.data());
+  EXPECT_EQ(global6_buf.size(), 384);
+  EXPECT_EQ(global7_buf.size(), 512);
 
   // Const overloads
-  const auto* const_ws = ws.get();
-  EXPECT_EQ(const_ws->GetHostPointer(0, 2), ws->GetHostBufferPtr(0, 2));
-  EXPECT_EQ(const_ws->GetHostPointer(0, 3), ws->GetHostBufferPtr(0, 3));
-  EXPECT_EQ(const_ws->GetHostSize(0, 2), slice_size);
-  EXPECT_EQ(const_ws->GetHostSize(0, 3), slice_size);
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<const uint8_t> const_slot2_buf,
+                       const_ws->GetHostBuffer(0, 2));
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<const uint8_t> const_slot3_buf,
+                       const_ws->GetHostBuffer(0, 3));
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<const uint8_t> const_global6_buf,
+                       const_ws->GetHostBuffer(1, 6));
+  EXPECT_EQ(const_slot2_buf.data(), raw2.data());
+  EXPECT_EQ(const_slot3_buf.data(), raw3.data());
+  EXPECT_EQ(const_global6_buf.data(), raw1_2.data());
+  EXPECT_EQ(const_slot2_buf.size(), 384);
+  EXPECT_EQ(const_slot3_buf.size(), 512);
+  EXPECT_EQ(const_global6_buf.size(), 896);
 }
 
 TEST_F(WeightSynchronizerTest, GetHostBufferMapsGlobalShardIndices) {
@@ -2716,17 +2829,33 @@ TEST_F(WeightSynchronizerTest, GetHostBufferMapsGlobalShardIndices) {
                        WeightSynchronizerBase::Create(
                            num_layers, num_shards, slice_size,
                            /*local_port=*/0, /*host_blocks_to_allocate=*/1));
+  std::vector<const uint8_t*> slot_ptrs;
+  std::vector<size_t> slot_sizes;
+  for (size_t l = 0; l < num_layers; ++l) {
+    for (size_t s = 0; s < num_shards; ++s) {
+      TF_ASSERT_OK_AND_ASSIGN(
+          absl::Span<const uint8_t> slot_buf,
+          std::as_const(*ws).GetHostBufferWithLocalIndex(l, s).Await());
+      slot_ptrs.push_back(slot_buf.data());
+      slot_sizes.push_back((l * num_shards + s + 1) * 128);
+    }
+  }
+  ws->SetExternalHostPointers(slot_ptrs, slot_sizes);
   ws->SetGlobalShardIndices({0, 2, 4, 6});
   const WeightSynchronizerBase& const_ws = *ws;
 
   // Global shard 6 is local slot 3 (modulo 4 would give slot 2).
   TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> buffer, ws->GetHostBuffer(1, 6));
-  EXPECT_EQ(buffer.data(), ws->GetHostBufferPtr(1, 3));
-  EXPECT_EQ(buffer.size(), slice_size);
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<const uint8_t> local_slot3,
+                       const_ws.GetHostBufferWithLocalIndex(1, 3).Await());
+  EXPECT_EQ(buffer.data(), local_slot3.data());
+  EXPECT_EQ(buffer.size(), 1024);
   TF_ASSERT_OK_AND_ASSIGN(absl::Span<const uint8_t> const_buffer,
                        const_ws.GetHostBuffer(1, 2));
-  EXPECT_EQ(const_buffer.data(), ws->GetHostBufferPtr(1, 1));
-  EXPECT_EQ(const_buffer.size(), slice_size);
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<const uint8_t> local_slot1,
+                       const_ws.GetHostBufferWithLocalIndex(1, 1).Await());
+  EXPECT_EQ(const_buffer.data(), local_slot1.data());
+  EXPECT_EQ(const_buffer.size(), 768);
 }
 
 TEST_F(WeightSynchronizerTest, GetHostBufferMapsLocalShardIndices) {
@@ -2737,17 +2866,39 @@ TEST_F(WeightSynchronizerTest, GetHostBufferMapsLocalShardIndices) {
                        WeightSynchronizerBase::Create(
                            num_layers, num_shards, slice_size,
                            /*local_port=*/0, /*host_blocks_to_allocate=*/1));
-  ws->SetLocalShardIndices({3, 2, 1, 0});
   const WeightSynchronizerBase& const_ws = *ws;
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<const uint8_t> local0,
+                       const_ws.GetHostBufferWithLocalIndex(0, 0).Await());
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<const uint8_t> local1,
+                       const_ws.GetHostBufferWithLocalIndex(0, 1).Await());
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<const uint8_t> local2,
+                       const_ws.GetHostBufferWithLocalIndex(0, 2).Await());
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<const uint8_t> local3,
+                       const_ws.GetHostBufferWithLocalIndex(0, 3).Await());
+  ws->SetExternalHostPointers(
+      {local0.data(), local1.data(), local2.data(), local3.data()},
+      {128, 256, 384, 512});
+  ws->SetLocalShardIndices({3, 2, 1, 0});
 
   // Shard 3 is listed at local slot 0 (modulo 4 would give slot 3).
   TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> buffer, ws->GetHostBuffer(0, 3));
-  EXPECT_EQ(buffer.data(), ws->GetHostBufferPtr(0, 0));
-  EXPECT_EQ(buffer.size(), slice_size);
+  EXPECT_EQ(buffer.data(), local0.data());
+  EXPECT_EQ(buffer.size(), 128);
   TF_ASSERT_OK_AND_ASSIGN(absl::Span<const uint8_t> const_buffer,
                        const_ws.GetHostBuffer(0, 0));
-  EXPECT_EQ(const_buffer.data(), ws->GetHostBufferPtr(0, 3));
-  EXPECT_EQ(const_buffer.size(), slice_size);
+  EXPECT_EQ(const_buffer.data(), local3.data());
+  EXPECT_EQ(const_buffer.size(), 512);
+
+  // GetHostBufferWithLocalIndex ignores
+  // SetLocalShardIndices/SetGlobalShardIndices.
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<const uint8_t> direct0,
+                       const_ws.GetHostBufferWithLocalIndex(0, 0).Await());
+  EXPECT_EQ(direct0.data(), local0.data());
+  EXPECT_EQ(direct0.size(), 128);
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> direct3,
+                       ws->GetHostBufferWithLocalIndex(0, 3).Await());
+  EXPECT_EQ(direct3.data(), local3.data());
+  EXPECT_EQ(direct3.size(), 512);
 }
 
 TEST_F(WeightSynchronizerTest, GetHostBufferLayerOutOfRange) {
@@ -2776,10 +2927,12 @@ TEST_F(WeightSynchronizerTest, GetHostBufferMissingBufferIsFailedPrecondition) {
                            num_layers, num_shards, slice_size,
                            /*local_port=*/0, /*host_blocks_to_allocate=*/1));
   ws->SetGlobalShardIndices({4, 6});
-  // Local slot 0 (global shard 4) loses its host buffer; slot 1 keeps its own.
-  ws->SetExternalHostPointers({nullptr, ws->GetHostBufferPtr(0, 1)},
-                              {slice_size, slice_size});
   const WeightSynchronizerBase& const_ws = *ws;
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<const uint8_t> local1,
+                       const_ws.GetHostBufferWithLocalIndex(0, 1).Await());
+  // Local slot 0 (global shard 4) loses its host buffer; slot 1 keeps its own.
+  ws->SetExternalHostPointers({nullptr, local1.data()},
+                              {slice_size, slice_size});
 
   ABSL_EXPECT_OK(ws->GetHostBuffer(0, 6));
   EXPECT_THAT(ws->GetHostBuffer(0, 4),
@@ -2788,6 +2941,194 @@ TEST_F(WeightSynchronizerTest, GetHostBufferMissingBufferIsFailedPrecondition) {
                   ::testing::HasSubstr("layer 0 shard 4 has no host buffer")));
   EXPECT_THAT(const_ws.GetHostBuffer(0, 4),
               ::absl_testing::StatusIs(absl::StatusCode::kFailedPrecondition));
+  EXPECT_THAT(ws->GetHostBufferWithLocalIndex(0, 0).Await(),
+              ::absl_testing::StatusIs(absl::StatusCode::kFailedPrecondition));
+  EXPECT_THAT(const_ws.GetHostBufferWithLocalIndex(0, 0).Await(),
+              ::absl_testing::StatusIs(absl::StatusCode::kFailedPrecondition));
+  EXPECT_THAT(const_ws.GetHostBufferWithLocalIndex(0, 2).Await(),
+              ::absl_testing::StatusIs(absl::StatusCode::kOutOfRange));
+}
+
+TEST_F(WeightSynchronizerTest,
+       GetHostBufferGlobalShardIndexOutOfBoundsLocalSlot) {
+  const size_t num_layers = 1;
+  const size_t num_shards = 4;
+  const size_t slice_size = 1024;
+  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<WeightSynchronizerBase> ws,
+                       WeightSynchronizerBase::Create(
+                           num_layers, num_shards, slice_size,
+                           /*local_port=*/0, /*host_blocks_to_allocate=*/1));
+  ws->SetGlobalShardIndices({0, 1, 2, 3, 4, 5, 6, 7});
+  const WeightSynchronizerBase& const_ws = *ws;
+
+  ABSL_EXPECT_OK(ws->GetHostBuffer(0, 3));
+  EXPECT_THAT(ws->GetHostBuffer(0, 7),
+              ::absl_testing::StatusIs(
+                  absl::StatusCode::kOutOfRange,
+                  ::testing::AllOf(::testing::HasSubstr("local slot 7"),
+                                   ::testing::HasSubstr("4 local shards"))));
+  EXPECT_THAT(const_ws.GetHostBuffer(0, 7),
+              ::absl_testing::StatusIs(
+                  absl::StatusCode::kOutOfRange,
+                  ::testing::AllOf(::testing::HasSubstr("local slot 7"),
+                                   ::testing::HasSubstr("4 local shards"))));
+}
+
+TEST_F(WeightSynchronizerTest,
+       GetHostBufferLocalShardIndexOutOfBoundsLocalSlot) {
+  const size_t num_layers = 1;
+  const size_t num_shards = 4;
+  const size_t slice_size = 1024;
+  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<WeightSynchronizerBase> ws,
+                       WeightSynchronizerBase::Create(
+                           num_layers, num_shards, slice_size,
+                           /*local_port=*/0, /*host_blocks_to_allocate=*/1));
+  ws->SetLocalShardIndices({0, 1, 2, 3, 4, 5, 6, 7});
+  const WeightSynchronizerBase& const_ws = *ws;
+
+  ABSL_EXPECT_OK(ws->GetHostBuffer(0, 3));
+  EXPECT_THAT(ws->GetHostBuffer(0, 7),
+              ::absl_testing::StatusIs(
+                  absl::StatusCode::kOutOfRange,
+                  ::testing::AllOf(::testing::HasSubstr("local slot 7"),
+                                   ::testing::HasSubstr("4 local shards"))));
+  EXPECT_THAT(const_ws.GetHostBuffer(0, 7),
+              ::absl_testing::StatusIs(
+                  absl::StatusCode::kOutOfRange,
+                  ::testing::AllOf(::testing::HasSubstr("local slot 7"),
+                                   ::testing::HasSubstr("4 local shards"))));
+}
+
+TEST_F(WeightSynchronizerTest,
+       GetHostBufferEmptyLocalIndicesIdentityAndUnownedFailClosed) {
+  const size_t num_layers = 1;
+  const size_t num_shards = 2;
+  const size_t slice_size = 1024;
+  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<WeightSynchronizerBase> ws,
+                       WeightSynchronizerBase::Create(
+                           num_layers, num_shards, slice_size,
+                           /*local_port=*/0, /*host_blocks_to_allocate=*/1));
+  const WeightSynchronizerBase& const_ws = *ws;
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<const uint8_t> buf0,
+                       const_ws.GetHostBufferWithLocalIndex(0, 0).Await());
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<const uint8_t> buf1,
+                       const_ws.GetHostBufferWithLocalIndex(0, 1).Await());
+  const uint8_t* ptr0 = buf0.data();
+  const uint8_t* ptr1 = buf1.data();
+  ws->SetExternalHostPointers({ptr0, ptr1}, {128, 256});
+  ws->SetGlobalShardIndices({4, 6});
+
+  // Empty local_shard_indices_ preserves identity [0, 2) alongside {4, 6}.
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> local0, ws->GetHostBuffer(0, 0));
+  EXPECT_EQ(local0.data(), ptr0);
+  EXPECT_EQ(local0.size(), 128);
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> local1, ws->GetHostBuffer(0, 1));
+  EXPECT_EQ(local1.data(), ptr1);
+  EXPECT_EQ(local1.size(), 256);
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> global4, ws->GetHostBuffer(0, 4));
+  EXPECT_EQ(global4.data(), ptr0);
+  EXPECT_EQ(global4.size(), 128);
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<const uint8_t> global6,
+                       const_ws.GetHostBuffer(0, 6));
+  EXPECT_EQ(global6.data(), ptr1);
+  EXPECT_EQ(global6.size(), 256);
+
+  // Unowned shards outside [0, 2) and {4, 6} fail closed instead of wrapping.
+  for (size_t unowned : {size_t{2}, size_t{5}, size_t{1} << 32, SIZE_MAX}) {
+    EXPECT_THAT(ws->GetHostBuffer(0, unowned),
+                ::absl_testing::StatusIs(absl::StatusCode::kOutOfRange,
+                                         ::testing::HasSubstr("not mapped")));
+  }
+}
+
+TEST_F(WeightSynchronizerTest,
+       GetHostBufferExplicitLocalIndicesFailClosedOnUnowned) {
+  const size_t num_layers = 1;
+  const size_t num_shards = 2;
+  const size_t slice_size = 1024;
+  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<WeightSynchronizerBase> ws,
+                       WeightSynchronizerBase::Create(
+                           num_layers, num_shards, slice_size,
+                           /*local_port=*/0, /*host_blocks_to_allocate=*/1));
+  TF_ASSERT_OK_AND_ASSIGN(
+      absl::Span<const uint8_t> buf0,
+      std::as_const(*ws).GetHostBufferWithLocalIndex(0, 0).Await());
+  TF_ASSERT_OK_AND_ASSIGN(
+      absl::Span<const uint8_t> buf1,
+      std::as_const(*ws).GetHostBufferWithLocalIndex(0, 1).Await());
+  const uint8_t* ptr0 = buf0.data();
+  const uint8_t* ptr1 = buf1.data();
+  ws->SetExternalHostPointers({ptr0, ptr1}, {128, 256});
+  ws->SetLocalShardIndices({2, 3});
+
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> local2, ws->GetHostBuffer(0, 2));
+  EXPECT_EQ(local2.data(), ptr0);
+  EXPECT_EQ(local2.size(), 128);
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> local3, ws->GetHostBuffer(0, 3));
+  EXPECT_EQ(local3.data(), ptr1);
+  EXPECT_EQ(local3.size(), 256);
+
+  for (size_t unowned : {size_t{0}, size_t{1}, size_t{5}}) {
+    EXPECT_THAT(ws->GetHostBuffer(0, unowned),
+                ::absl_testing::StatusIs(absl::StatusCode::kOutOfRange,
+                                         ::testing::HasSubstr("not mapped")));
+  }
+
+  ws->SetGlobalShardIndices({4, 6});
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> global4, ws->GetHostBuffer(0, 4));
+  EXPECT_EQ(global4.data(), ptr0);
+  EXPECT_EQ(global4.size(), 128);
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> global6, ws->GetHostBuffer(0, 6));
+  EXPECT_EQ(global6.data(), ptr1);
+  EXPECT_EQ(global6.size(), 256);
+  for (size_t unowned : {size_t{0}, size_t{1}, size_t{5}}) {
+    EXPECT_THAT(ws->GetHostBuffer(0, unowned),
+                ::absl_testing::StatusIs(absl::StatusCode::kOutOfRange,
+                                         ::testing::HasSubstr("not mapped")));
+  }
+}
+
+TEST_F(WeightSynchronizerTest,
+       GetHostBufferRejectsNegativeAndTruncatedShardIndices) {
+  const size_t num_layers = 1;
+  const size_t num_shards = 2;
+  const size_t slice_size = 1024;
+  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<WeightSynchronizerBase> ws,
+                       WeightSynchronizerBase::Create(
+                           num_layers, num_shards, slice_size,
+                           /*local_port=*/0, /*host_blocks_to_allocate=*/1));
+  TF_ASSERT_OK_AND_ASSIGN(
+      absl::Span<const uint8_t> buf0,
+      std::as_const(*ws).GetHostBufferWithLocalIndex(0, 0).Await());
+  TF_ASSERT_OK_AND_ASSIGN(
+      absl::Span<const uint8_t> buf1,
+      std::as_const(*ws).GetHostBufferWithLocalIndex(0, 1).Await());
+  const uint8_t* ptr0 = buf0.data();
+  const uint8_t* ptr1 = buf1.data();
+  ws->SetExternalHostPointers({ptr0, ptr1}, {128, 256});
+
+  ws->SetLocalShardIndices({0, -1});
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> local0, ws->GetHostBuffer(0, 0));
+  EXPECT_EQ(local0.data(), ptr0);
+  EXPECT_EQ(local0.size(), 128);
+  EXPECT_THAT(ws->GetHostBuffer(0, size_t{1} << 32),
+              ::absl_testing::StatusIs(absl::StatusCode::kOutOfRange,
+                                       ::testing::HasSubstr("not mapped")));
+  EXPECT_THAT(ws->GetHostBuffer(0, SIZE_MAX),
+              ::absl_testing::StatusIs(absl::StatusCode::kOutOfRange,
+                                       ::testing::HasSubstr("not mapped")));
+
+  ws->SetLocalShardIndices({});
+  ws->SetGlobalShardIndices({0, -1});
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> global0, ws->GetHostBuffer(0, 0));
+  EXPECT_EQ(global0.data(), ptr0);
+  EXPECT_EQ(global0.size(), 128);
+  EXPECT_THAT(ws->GetHostBuffer(0, size_t{1} << 32),
+              ::absl_testing::StatusIs(absl::StatusCode::kOutOfRange,
+                                       ::testing::HasSubstr("not mapped")));
+  EXPECT_THAT(ws->GetHostBuffer(0, SIZE_MAX),
+              ::absl_testing::StatusIs(absl::StatusCode::kOutOfRange,
+                                       ::testing::HasSubstr("not mapped")));
 }
 
 TEST_F(WeightSynchronizerTest,
@@ -2819,10 +3160,12 @@ TEST_F(WeightSynchronizerTest,
 
   const uint8_t fill_bytes[4] = {0x11, 0x22, 0x33, 0x44};
   for (size_t s = 0; s < num_shards; ++s) {
-    uint8_t* src_ptr = const_cast<uint8_t*>(ws_source->GetHostPointer(0, s));
-    uint8_t* dst_ptr = const_cast<uint8_t*>(ws_dest->GetHostPointer(0, s));
-    ASSERT_NE(src_ptr, nullptr);
-    ASSERT_NE(dst_ptr, nullptr);
+    TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> src_buf,
+                         ws_source->GetHostBuffer(0, s));
+    uint8_t* src_ptr = src_buf.data();
+    TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> dst_buf,
+                         ws_dest->GetHostBuffer(0, s));
+    uint8_t* dst_ptr = dst_buf.data();
     std::memset(src_ptr, fill_bytes[s], slice_byte_size);
     std::memset(dst_ptr, 0x00, slice_byte_size);
   }
@@ -2849,10 +3192,12 @@ TEST_F(WeightSynchronizerTest,
   ASSERT_OK(ws_dest->WaitForTransferCompletion(request.uuid()));
 
   for (size_t s = 0; s < num_shards; ++s) {
-    const uint8_t* dst_ptr = ws_dest->GetHostBufferPtr(0, s);
-    ASSERT_NE(dst_ptr, nullptr);
+    TF_ASSERT_OK_AND_ASSIGN(
+        absl::Span<const uint8_t> dst_buf,
+        std::as_const(*ws_dest).GetHostBufferWithLocalIndex(0, s).Await());
+    ASSERT_EQ(dst_buf.size(), slice_byte_size);
     for (size_t b = 0; b < slice_byte_size; ++b) {
-      EXPECT_EQ(dst_ptr[b], fill_bytes[s])
+      EXPECT_EQ(dst_buf[b], fill_bytes[s])
           << "Mismatch at slot " << s << " byte " << b;
     }
   }
@@ -2884,10 +3229,12 @@ TEST_F(WeightSynchronizerTest, PushWeightsReshardedLocalShardIndicesFallback) {
 
   const uint8_t fill_bytes[4] = {0x11, 0x22, 0x33, 0x44};
   for (size_t s = 0; s < num_shards; ++s) {
-    uint8_t* src_ptr = const_cast<uint8_t*>(ws_source->GetHostPointer(0, s));
-    uint8_t* dst_ptr = const_cast<uint8_t*>(ws_dest->GetHostPointer(0, s));
-    ASSERT_NE(src_ptr, nullptr);
-    ASSERT_NE(dst_ptr, nullptr);
+    TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> src_buf,
+                         ws_source->GetHostBuffer(0, s));
+    uint8_t* src_ptr = src_buf.data();
+    TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> dst_buf,
+                         ws_dest->GetHostBuffer(0, s));
+    uint8_t* dst_ptr = dst_buf.data();
     std::memset(src_ptr, fill_bytes[s], slice_byte_size);
     std::memset(dst_ptr, 0x00, slice_byte_size);
   }
@@ -2914,10 +3261,12 @@ TEST_F(WeightSynchronizerTest, PushWeightsReshardedLocalShardIndicesFallback) {
   ASSERT_OK(ws_dest->WaitForTransferCompletion(request.uuid()));
 
   for (size_t s = 0; s < num_shards; ++s) {
-    const uint8_t* dst_ptr = ws_dest->GetHostBufferPtr(0, s);
-    ASSERT_NE(dst_ptr, nullptr);
+    TF_ASSERT_OK_AND_ASSIGN(
+        absl::Span<const uint8_t> dst_buf,
+        std::as_const(*ws_dest).GetHostBufferWithLocalIndex(0, s).Await());
+    ASSERT_EQ(dst_buf.size(), slice_byte_size);
     for (size_t b = 0; b < slice_byte_size; ++b) {
-      EXPECT_EQ(dst_ptr[b], fill_bytes[s])
+      EXPECT_EQ(dst_buf[b], fill_bytes[s])
           << "Mismatch at slot " << s << " byte " << b;
     }
   }
@@ -2948,10 +3297,12 @@ TEST_F(WeightSynchronizerTest,
   ws_source->SetGlobalShardIndices({3});
   ws_dest->SetGlobalShardIndices({3});
 
-  uint8_t* src_ptr = const_cast<uint8_t*>(ws_source->GetHostPointer(0, 0));
-  uint8_t* dst_ptr = const_cast<uint8_t*>(ws_dest->GetHostPointer(0, 0));
-  ASSERT_NE(src_ptr, nullptr);
-  ASSERT_NE(dst_ptr, nullptr);
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> src_buf,
+                       ws_source->GetHostBuffer(0, 0));
+  uint8_t* src_ptr = src_buf.data();
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> dst_buf,
+                       ws_dest->GetHostBuffer(0, 0));
+  uint8_t* dst_ptr = dst_buf.data();
   std::memset(src_ptr, 0x5A, slice_byte_size);
   std::memset(dst_ptr, 0x00, slice_byte_size);
 
@@ -2971,8 +3322,10 @@ TEST_F(WeightSynchronizerTest,
   ASSERT_OK(ws_source->PushWeightsResharded(request));
   ASSERT_OK(ws_dest->WaitForTransferCompletion(request.uuid()));
 
-  const uint8_t* out = ws_dest->GetHostBufferPtr(0, 0);
-  ASSERT_NE(out, nullptr);
+  TF_ASSERT_OK_AND_ASSIGN(
+      absl::Span<const uint8_t> out,
+      std::as_const(*ws_dest).GetHostBufferWithLocalIndex(0, 0).Await());
+  ASSERT_EQ(out.size(), slice_byte_size);
   for (size_t b = 0; b < slice_byte_size; ++b) {
     EXPECT_EQ(out[b], 0x5A) << "Mismatch at byte " << b;
   }
@@ -3010,12 +3363,14 @@ TEST_F(WeightSynchronizerTest,
 
   const uint8_t fill_bytes[4] = {0x11, 0x22, 0x33, 0x44};
   for (size_t s = 0; s < num_shards; ++s) {
-    uint8_t* src_ptr = const_cast<uint8_t*>(ws_source->GetHostBufferPtr(0, s));
-    uint8_t* dst_ptr = const_cast<uint8_t*>(ws_dest->GetHostBufferPtr(0, s));
-    ASSERT_NE(src_ptr, nullptr);
-    ASSERT_NE(dst_ptr, nullptr);
-    std::memset(src_ptr, fill_bytes[s], slice_byte_size);
-    std::memset(dst_ptr, 0x00, slice_byte_size);
+    TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> src_buf,
+                         ws_source->GetHostBufferWithLocalIndex(0, s).Await());
+    TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> dst_buf,
+                         ws_dest->GetHostBufferWithLocalIndex(0, s).Await());
+    ASSERT_EQ(src_buf.size(), slice_byte_size);
+    ASSERT_EQ(dst_buf.size(), slice_byte_size);
+    std::memset(src_buf.data(), fill_bytes[s], slice_byte_size);
+    std::memset(dst_buf.data(), 0x00, slice_byte_size);
   }
 
   tpu_sync::rpc::StartTransferRequest request;
@@ -3040,10 +3395,12 @@ TEST_F(WeightSynchronizerTest,
   ASSERT_OK(ws_dest->WaitForTransferCompletion(request.uuid()));
 
   for (size_t s = 0; s < num_shards; ++s) {
-    const uint8_t* dst_ptr = ws_dest->GetHostBufferPtr(0, s);
-    ASSERT_NE(dst_ptr, nullptr);
+    TF_ASSERT_OK_AND_ASSIGN(
+        absl::Span<const uint8_t> dst_buf,
+        std::as_const(*ws_dest).GetHostBufferWithLocalIndex(0, s).Await());
+    ASSERT_EQ(dst_buf.size(), slice_byte_size);
     for (size_t b = 0; b < slice_byte_size; ++b) {
-      EXPECT_EQ(dst_ptr[b], fill_bytes[s])
+      EXPECT_EQ(dst_buf[b], fill_bytes[s])
           << "Mismatch at slot " << s << " byte " << b;
     }
   }
@@ -3078,12 +3435,14 @@ TEST_F(WeightSynchronizerTest,
 
   const uint8_t fill_bytes[4] = {0xAA, 0xBB, 0xCC, 0xDD};
   for (size_t s = 0; s < num_shards; ++s) {
-    uint8_t* src_ptr = const_cast<uint8_t*>(ws_source->GetHostBufferPtr(0, s));
-    uint8_t* dst_ptr = const_cast<uint8_t*>(ws_dest->GetHostBufferPtr(0, s));
-    ASSERT_NE(src_ptr, nullptr);
-    ASSERT_NE(dst_ptr, nullptr);
-    std::memset(src_ptr, fill_bytes[s], slice_byte_size);
-    std::memset(dst_ptr, 0x00, slice_byte_size);
+    TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> src_buf,
+                         ws_source->GetHostBufferWithLocalIndex(0, s).Await());
+    TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> dst_buf,
+                         ws_dest->GetHostBufferWithLocalIndex(0, s).Await());
+    ASSERT_EQ(src_buf.size(), slice_byte_size);
+    ASSERT_EQ(dst_buf.size(), slice_byte_size);
+    std::memset(src_buf.data(), fill_bytes[s], slice_byte_size);
+    std::memset(dst_buf.data(), 0x00, slice_byte_size);
   }
 
   tpu_sync::rpc::StartTransferRequest request;
@@ -3110,10 +3469,12 @@ TEST_F(WeightSynchronizerTest,
   ASSERT_OK(ws_dest->WaitForTransferCompletion(request.uuid()));
 
   for (size_t s = 0; s < num_shards; ++s) {
-    const uint8_t* dst_ptr = ws_dest->GetHostBufferPtr(0, s);
-    ASSERT_NE(dst_ptr, nullptr);
+    TF_ASSERT_OK_AND_ASSIGN(
+        absl::Span<const uint8_t> dst_buf,
+        std::as_const(*ws_dest).GetHostBufferWithLocalIndex(0, s).Await());
+    ASSERT_EQ(dst_buf.size(), slice_byte_size);
     for (size_t b = 0; b < slice_byte_size; ++b) {
-      EXPECT_EQ(dst_ptr[b], fill_bytes[s])
+      EXPECT_EQ(dst_buf[b], fill_bytes[s])
           << "Mismatch at slot " << s << " byte " << b;
     }
   }
@@ -3169,13 +3530,15 @@ TEST_F(WeightSynchronizerTest,
 
   for (int step = 0; step < 2; ++step) {
     for (size_t s = 0; s < num_shards; ++s) {
-      uint8_t* src_ptr =
-          const_cast<uint8_t*>(ws_source->GetHostBufferPtr(0, s));
-      uint8_t* dst_ptr = const_cast<uint8_t*>(ws_dest->GetHostBufferPtr(0, s));
-      ASSERT_NE(src_ptr, nullptr);
-      ASSERT_NE(dst_ptr, nullptr);
-      std::memset(src_ptr, step_patterns[step][s], slice_byte_size);
-      std::memset(dst_ptr, 0x00, slice_byte_size);
+      TF_ASSERT_OK_AND_ASSIGN(
+          absl::Span<uint8_t> src_buf,
+          ws_source->GetHostBufferWithLocalIndex(0, s).Await());
+      TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> dst_buf,
+                           ws_dest->GetHostBufferWithLocalIndex(0, s).Await());
+      ASSERT_EQ(src_buf.size(), slice_byte_size);
+      ASSERT_EQ(dst_buf.size(), slice_byte_size);
+      std::memset(src_buf.data(), step_patterns[step][s], slice_byte_size);
+      std::memset(dst_buf.data(), 0x00, slice_byte_size);
     }
 
     request.set_uuid(step_uuids[step]);
@@ -3185,10 +3548,12 @@ TEST_F(WeightSynchronizerTest,
     ASSERT_OK(ws_dest->WaitForTransferCompletion(request.uuid()));
 
     for (size_t s = 0; s < num_shards; ++s) {
-      const uint8_t* dst_ptr = ws_dest->GetHostBufferPtr(0, s);
-      ASSERT_NE(dst_ptr, nullptr);
+      TF_ASSERT_OK_AND_ASSIGN(
+          absl::Span<const uint8_t> dst_buf,
+          std::as_const(*ws_dest).GetHostBufferWithLocalIndex(0, s).Await());
+      ASSERT_EQ(dst_buf.size(), slice_byte_size);
       for (size_t b = 0; b < slice_byte_size; ++b) {
-        EXPECT_EQ(dst_ptr[b], step_patterns[step][s])
+        EXPECT_EQ(dst_buf[b], step_patterns[step][s])
             << "Step " << step << " mismatch at slot " << s << " byte " << b;
       }
     }
@@ -3473,12 +3838,15 @@ TEST_F(WeightSynchronizerTest,
   // Initialize source and destination host staging buffers with zeros so only
   // completed D2H copies can populate 0x30 + l.
   for (size_t l = 0; l < kNumLayers; ++l) {
-    std::memset(const_cast<uint8_t*>(ws_source->GetHostPointer(l, 0)), 0x00,
-                kSliceByteSize);
-    std::memset(const_cast<uint8_t*>(ws_dest1->GetHostPointer(l, 0)), 0x00,
-                kSliceByteSize);
-    std::memset(const_cast<uint8_t*>(ws_dest2->GetHostPointer(l, 0)), 0x00,
-                kSliceByteSize);
+    TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> src_buf,
+                         ws_source->GetHostBuffer(l, 0));
+    std::memset(src_buf.data(), 0x00, kSliceByteSize);
+    TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> dst1_buf,
+                         ws_dest1->GetHostBuffer(l, 0));
+    std::memset(dst1_buf.data(), 0x00, kSliceByteSize);
+    TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> dst2_buf,
+                         ws_dest2->GetHostBuffer(l, 0));
+    std::memset(dst2_buf.data(), 0x00, kSliceByteSize);
   }
 
   constexpr uint64_t kSharedUuid = 90001;
@@ -3522,8 +3890,12 @@ TEST_F(WeightSynchronizerTest,
   EXPECT_EQ(ws_source->GetMetrics().d2h_call_count, 1);
   for (size_t l = 0; l < kNumLayers; ++l) {
     const uint8_t expected = static_cast<uint8_t>(0x30 + l);
-    const uint8_t* dst1_ptr = ws_dest1->GetHostPointer(l, 0);
-    const uint8_t* dst2_ptr = ws_dest2->GetHostPointer(l, 0);
+    TF_ASSERT_OK_AND_ASSIGN(absl::Span<const uint8_t> dst1_buf,
+                         ws_dest1->GetHostBuffer(l, 0));
+    const uint8_t* dst1_ptr = dst1_buf.data();
+    TF_ASSERT_OK_AND_ASSIGN(absl::Span<const uint8_t> dst2_buf,
+                         ws_dest2->GetHostBuffer(l, 0));
+    const uint8_t* dst2_ptr = dst2_buf.data();
     for (size_t b = 0; b < kSliceByteSize; ++b) {
       EXPECT_EQ(dst1_ptr[b], expected) << "dest1 layer " << l << " byte " << b;
       EXPECT_EQ(dst2_ptr[b], expected) << "dest2 layer " << l << " byte " << b;
@@ -4095,8 +4467,12 @@ void ExpectErr(const absl::Status& s, absl::StatusCode code,
 
 std::vector<uint8_t> ReadHostLayerBytes(const WeightSynchronizerBase& ws,
                                         size_t layer_idx, size_t bytes) {
-  const uint8_t* ptr = ws.GetHostBufferPtr(layer_idx, 0);
-  return std::vector<uint8_t>(ptr, ptr + bytes);
+  absl::StatusOr<absl::Span<const uint8_t>> buf =
+      ws.GetHostBufferWithLocalIndex(layer_idx, 0).Await();
+  EXPECT_TRUE(buf.ok()) << buf.status();
+  if (!buf.ok()) return {};
+  return std::vector<uint8_t>(buf->data(),
+                              buf->data() + std::min(bytes, buf->size()));
 }
 
 std::future<absl::Status> PushAsync(WeightSynchronizerBase& ws,
@@ -4180,25 +4556,30 @@ TEST_F(WeightSynchronizerTest,
   constexpr absl::string_view kErr = "simulated_d2h_dma_failure_layer_1";
   g1.promise.Set(absl::UnavailableError(kErr));
   ExpectErr(d2h_future.Await(), absl::StatusCode::kUnavailable, {kErr});
-  ABSL_EXPECT_OK(source->WaitForExplicitD2h(0));
-  TF_ASSERT_OK_AND_ASSIGN(const uint8_t* ptr0,
-                       source->WaitAndGetHostBufferPtr(0, 0));
-  EXPECT_EQ(ptr0, source->GetHostBufferPtr(0, 0));
-  ExpectErr(source->WaitForExplicitD2h(1), absl::StatusCode::kUnavailable,
-            {kErr});
-  ExpectErr(source->WaitAndGetHostBufferPtr(1, 0).status(),
+  TF_ASSERT_OK_AND_ASSIGN(
+      absl::Span<const uint8_t> buf0,
+      std::as_const(*source).GetHostBufferWithLocalIndex(0, 0).Await());
+  EXPECT_EQ(buf0.size(), kBytes);
+  EXPECT_EQ(buf0.front(), 0x33);
+  ExpectErr(
+      std::as_const(*source).GetHostBufferWithLocalIndex(1, 0).Await().status(),
+      absl::StatusCode::kUnavailable, {kErr});
+  ExpectErr(source->GetHostBufferWithLocalIndex(1, 0).Await().status(),
             absl::StatusCode::kUnavailable, {kErr});
-  ExpectErr(source->WaitAndGetHostBufferPtr(2, 0).status(),
-            absl::StatusCode::kOutOfRange, {"layer_idx=2", "num_layers=2"});
+  ExpectErr(
+      std::as_const(*source).GetHostBufferWithLocalIndex(2, 0).Await().status(),
+      absl::StatusCode::kOutOfRange, {"layer_idx=2", "num_layers=2"});
   ExpectErr(source->H2d().status(), absl::StatusCode::kUnavailable, {kErr});
   ExpectErr(source->PushWeightsResharded(
                 MakeSimplePushRequest(92002, true, *dest, kNumLayers, kBytes)),
             absl::StatusCode::kUnavailable, {kErr});
 
-  // Positive recovery: a clean D2h() restores WaitAndGetHostBufferPtr/H2d/push.
+  // Positive recovery: a clean D2h() restores
+  // GetHostBufferWithLocalIndex/H2d/push.
   TF_ASSERT_OK_AND_ASSIGN(auto recovery_d2h, source->D2h());
   ABSL_ASSERT_OK(recovery_d2h.Await());
-  ABSL_EXPECT_OK(source->WaitAndGetHostBufferPtr(1, 0));
+  ABSL_EXPECT_OK(
+      std::as_const(*source).GetHostBufferWithLocalIndex(1, 0).Await());
   TF_ASSERT_OK_AND_ASSIGN(auto recovery_h2d, source->H2d());
   ABSL_ASSERT_OK(recovery_h2d.Await());
   ABSL_ASSERT_OK(dest->RegisterExpectedChunks(92003, 2));
@@ -4302,24 +4683,18 @@ TEST_F(WeightSynchronizerTest,
   TF_ASSERT_OK_AND_ASSIGN(auto source, CreateU8Source({raw}));
   TF_ASSERT_OK_AND_ASSIGN(auto dest,
                        WeightSynchronizerBase::Create(1, 1, kBytes, 0));
-  // Part 1a: WaitAndGetHostBufferPtr() waits for an in-flight explicit D2h().
+  // Part 1a: GetHostBufferWithLocalIndex() waits for an in-flight explicit
+  // D2h() before resolving.
   auto g1 = raw->ArmGate();
   TF_ASSERT_OK_AND_ASSIGN(auto first_d2h, source->D2h());
   g1.started->WaitForNotification();
   EXPECT_EQ(raw->d2h_call_count(), 1u);
-  absl::Notification host_read_done;
-  uint8_t observed_first_byte = 0;
-  std::thread host_reader([&]() {
-    TF_ASSERT_OK_AND_ASSIGN(const uint8_t* ptr,
-                         source->WaitAndGetHostBufferPtr(0, 0));
-    observed_first_byte = ptr[0];
-    host_read_done.Notify();
-  });
-  EXPECT_FALSE(
-      host_read_done.WaitForNotificationWithTimeout(absl::Milliseconds(50)));
+  xla::Future<absl::Span<const uint8_t>> host_buf_future =
+      std::as_const(*source).GetHostBufferWithLocalIndex(0, 0);
+  EXPECT_FALSE(host_buf_future.IsReady());
   g1.promise.Set(absl::OkStatus());
-  host_reader.join();
-  EXPECT_EQ(observed_first_byte, 0x11);
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<const uint8_t> buf, host_buf_future.Await());
+  EXPECT_EQ(buf[0], 0x11);
   ABSL_ASSERT_OK(first_d2h.Await());
 
   // Part 1b: A second explicit D2h() serializes behind the in-flight D2h().
@@ -4342,7 +4717,10 @@ TEST_F(WeightSynchronizerTest,
   ABSL_ASSERT_OK(second_d2h.Await());
   ABSL_ASSERT_OK(third_d2h_done.get());
   EXPECT_EQ(raw->d2h_call_count(), 3u);
-  EXPECT_EQ(source->GetHostBufferPtr(0, 0)[0], 0x33);
+  TF_ASSERT_OK_AND_ASSIGN(
+      absl::Span<const uint8_t> after_d2h,
+      std::as_const(*source).GetHostBufferWithLocalIndex(0, 0).Await());
+  EXPECT_EQ(after_d2h[0], 0x33);
 
   // Part 2: In-push D2H (skip_d2h=false) and unawaited D2h() + BindWeights()
   // serialize behind explicit D2h().
@@ -4369,7 +4747,10 @@ TEST_F(WeightSynchronizerTest,
   ABSL_ASSERT_OK(in_push_done.get());
   ABSL_ASSERT_OK(dest->WaitForTransferCompletion(kInPushUuid));
   EXPECT_EQ(raw->d2h_call_count(), 5u);
-  EXPECT_EQ(dest->GetHostBufferPtr(0, 0)[0], 0x55);
+  TF_ASSERT_OK_AND_ASSIGN(
+      absl::Span<const uint8_t> after_push,
+      std::as_const(*dest).GetHostBufferWithLocalIndex(0, 0).Await());
+  EXPECT_EQ(after_push[0], 0x55);
   // Dropping the returned future without awaiting is still awaited by rebind.
   (void)source->D2h();
   ABSL_ASSERT_OK(source->BindWeights({{GatedRawBuffer::MakeU8Handle(raw)}}));
@@ -4404,7 +4785,9 @@ TEST_F(WeightSynchronizerTest, PreTiledRelayAndActivePushGuards) {
   relay->StoreSkipTiling(kRelayUuid, recv_req);
   relay->StoreSkipTiling(kRelayUuid, relay_req);
   ABSL_ASSERT_OK(relay->RegisterExpectedLayerChunks(kRelayUuid, {{1, 1}}));
-  std::memset(relay->GetHostPointer(0, 0), 0xC1, kBytes);
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> relay_l0_buf,
+                       relay->GetHostBuffer(0, 0));
+  std::memset(relay_l0_buf.data(), 0xC1, kBytes);
   auto push_fut = PushAsync(*relay, relay_req);
   ASSERT_TRUE(dest->layer_received(0).WaitForNotificationWithTimeout(
       absl::Seconds(10)));
@@ -4417,7 +4800,9 @@ TEST_F(WeightSynchronizerTest, PreTiledRelayAndActivePushGuards) {
   ExpectErr(relay->BindWeights({{h0}, {h1}}),
             absl::StatusCode::kFailedPrecondition, {"active_h2h_pushes=1"});
   ABSL_EXPECT_OK(relay->BindWeights({}));
-  std::memset(relay->GetHostPointer(1, 0), 0xD2, kBytes);
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> relay_l1_buf,
+                       relay->GetHostBuffer(1, 0));
+  std::memset(relay_l1_buf.data(), 0xD2, kBytes);
   ABSL_ASSERT_OK(relay->OnLayerDataReceived(1, kRelayUuid));
   ABSL_ASSERT_OK(relay->OnDataReceived(kRelayUuid));
   ABSL_ASSERT_OK(push_fut.get());
@@ -4470,8 +4855,14 @@ TEST_F(WeightSynchronizerTest,
     source->UnbindWeights();
     ABSL_ASSERT_OK(push_fut.get());
     ABSL_ASSERT_OK(dest->WaitForTransferCompletion(uuid));
-    EXPECT_EQ(dest->GetHostBufferPtr(0, 0)[0], v0);
-    EXPECT_EQ(dest->GetHostBufferPtr(1, 0)[0], v1);
+    TF_ASSERT_OK_AND_ASSIGN(
+        absl::Span<const uint8_t> dst0,
+        std::as_const(*dest).GetHostBufferWithLocalIndex(0, 0).Await());
+    TF_ASSERT_OK_AND_ASSIGN(
+        absl::Span<const uint8_t> dst1,
+        std::as_const(*dest).GetHostBufferWithLocalIndex(1, 0).Await());
+    EXPECT_EQ(dst0[0], v0);
+    EXPECT_EQ(dst1[0], v1);
   }
 }
 

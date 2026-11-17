@@ -32,14 +32,17 @@
 #include "absl/functional/any_invocable.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
 #include "absl/types/span.h"
+#include "grpcpp/channel.h"
 #include "peregrine/src/api/v1/rate_limiter.h"
 #include "xla/future.h"
 #include "xla/pjrt/c/pjrt_c_api.h"
 #include "xla/pjrt/c/pjrt_c_api_raw_buffer_extension.h"
+#include "tpu_sync/common/control_pipe/grpc_control_pipe.h"
 #include "tpu_sync/core/numa_thread_pool.h"
 #include "tpu_sync/core/raiden_manager_base.h"
 #include "tpu_sync/core/raiden_transfer_endpoint.h"
@@ -154,6 +157,13 @@ class WeightSynchronizerBase : public tpu_raiden::RaidenManagerBase {
   bool is_listener_active() const;
   virtual std::vector<RaidenTransferEndpoint> get_local_endpoints() const;
 
+  // Positive ID identifying this live synchronizer instance (see
+  // `target_incarnation_id` in weight_transfer_worker_service.proto). Derived
+  // from the creation time in microseconds since the Unix epoch so a
+  // restarted worker gets a distinct ID; compared only for equality, never
+  // interpreted as a timestamp or ordered.
+  int64_t incarnation_id() const { return incarnation_id_; }
+
   ~WeightSynchronizerBase() override;
 
   void SetGlobalShardIndices(std::vector<int64_t> indices) {
@@ -198,26 +208,41 @@ class WeightSynchronizerBase : public tpu_raiden::RaidenManagerBase {
   virtual absl::Status PushWeightsReshardedLocal(
       const tpu_sync::rpc::StartTransferRequest& request);
 
-  const uint8_t* GetHostBufferPtr(size_t layer_idx, size_t shard_idx) const {
-    if (layer_idx >= num_layers_ || shard_idx >= num_shards_) {
-      return nullptr;
-    }
-    return layers_[layer_idx].shards[shard_idx].host_ptr;
-  }
+  // RawBufferTransportDelegate. Returns the gRPC channel to the listener
+  // endpoint a push recorded for data-plane |peer| from
+  // StartTransferRequest.peer_control_endpoints. Returns nullptr, which fails
+  // the connection, when no endpoint is recorded for |peer| or the channel
+  // cannot be created. Called from transport send threads when PSP-TCP is
+  // required. Thread-safe.
+  std::shared_ptr<grpc::Channel> GetPeregrineChannel(absl::string_view peer)
+      override ABSL_LOCKS_EXCLUDED(peer_control_endpoints_mu_);
 
-  // Waits for any in-flight explicit D2h() on `layer_idx` and returns the host
-  // staging buffer pointer of `(layer_idx, shard_idx)`.
-  absl::StatusOr<const uint8_t*> WaitAndGetHostBufferPtr(size_t layer_idx,
-                                                         size_t shard_idx) const
+  // Local host staging buffer of (|layer_idx|, |local_shard_idx|) without
+  // `local_shard_indices_` or `global_shard_indices_` remapping. Checks index
+  // bounds (`OutOfRange`) and non-null `host_ptr` (`FailedPrecondition`), and
+  // waits on any in-flight explicit `D2h()` on |layer_idx| before resolving to
+  // the buffer span (an OK span has a non-null `data()` and may be empty). When
+  // no explicit `D2h()` is pending for |layer_idx|, the returned future is
+  // already ready.
+  xla::Future<absl::Span<const uint8_t>> GetHostBufferWithLocalIndex(
+      size_t layer_idx, size_t local_shard_idx) const
       ABSL_LOCKS_EXCLUDED(explicit_d2h_mu_);
-  absl::Status WaitForExplicitD2h(size_t layer_idx) const
+  xla::Future<absl::Span<uint8_t>> GetHostBufferWithLocalIndex(
+      size_t layer_idx, size_t local_shard_idx)
       ABSL_LOCKS_EXCLUDED(explicit_d2h_mu_);
 
-  uint8_t* GetHostPointer(size_t layer_idx, size_t shard_idx) override;
-  size_t GetHostSize(size_t layer_idx, size_t shard_idx) override;
-  const uint8_t* GetHostPointer(size_t layer_idx,
-                                size_t shard_idx) const override;
-  size_t GetHostSize(size_t layer_idx, size_t shard_idx) const override;
+  // Host staging buffer of (|layer_idx|, |shard_idx|), remapping |shard_idx|
+  // via `local_shard_indices_`, then `global_shard_indices_`, falling back to
+  // identity `[0, shards.size())` when `local_shard_indices_` is empty (and
+  // modulo `shards.size()` only when both index lists are empty). Returns
+  // OutOfRange when |layer_idx| has no host layer, that layer has no shards,
+  // |shard_idx| is unmapped when shard index maps are configured, or the
+  // resolved local slot is >= `shards.size()`, and FailedPrecondition
+  // ("has no host buffer") when the resolved shard has no host buffer. An OK
+  // span has a non-null `data()` and may be empty.
+  using RaidenManagerBase::GetHostBuffer;
+  absl::StatusOr<absl::Span<const uint8_t>> GetHostBuffer(
+      size_t layer_idx, size_t shard_idx) const override;
 
   // Returns the tiling scratchpad of `shard_idx`, shared by all layers. The
   // pointer may be reallocated by a later H2D/D2H that needs more space.
@@ -260,11 +285,11 @@ class WeightSynchronizerBase : public tpu_raiden::RaidenManagerBase {
   // `uuid`.
   absl::Status TileLayer(size_t layer_idx, uint64_t uuid = 0);
   // Copies bound device buffers into host staging buffers asynchronously:
-  // skip_d2h=true pushes and WaitAndGetHostBufferPtr() wait per layer; H2d()
-  // waits for the whole in-flight D2h(). The future holds no device buffers;
-  // once a shard's copy+detile completes it no longer holds them (bound weights
-  // keep theirs until UnbindWeights()). Serializes behind in-flight D2H; fails
-  // if unbound or H2H is sending.
+  // skip_d2h=true pushes and GetHostBufferWithLocalIndex() wait per layer;
+  // H2d() waits for the whole in-flight D2h(). The future holds no
+  // device buffers; once a shard's copy+detile completes it no longer holds
+  // them (bound weights keep theirs until UnbindWeights()). Serializes behind
+  // in-flight D2H; fails if unbound or H2H is sending.
   virtual absl::StatusOr<raiden::PjRtCopyFuture> D2h(uint64_t uuid = 0);
   absl::StatusOr<raiden::PjRtCopyFuture> D2hLayer(
       size_t layer_idx, uint64_t uuid = 0,
@@ -475,6 +500,10 @@ class WeightSynchronizerBase : public tpu_raiden::RaidenManagerBase {
   }
 
  private:
+  // Calls RecordPeerControlEndpoints() for plan-less pushes.
+  friend class WeightSynchronizerListener;
+  friend class WeightSynchronizerBaseTestPeer;
+
   // Shared tail of InitDeviceBuffers()/InitHostBuffers(): starts the listener
   // on `listener_port` when set, creates the auto-H2D pool and per-shard
   // scratchpads, and records the initial host-buffer occupancy metric.
@@ -524,6 +553,9 @@ class WeightSynchronizerBase : public tpu_raiden::RaidenManagerBase {
   // When enabled, automatically schedules asynchronous device transfers (H2D)
   // upon complete host buffer writes.
   bool auto_h2d_ = false;
+
+  // See incarnation_id().
+  const int64_t incarnation_id_ = absl::ToUnixMicros(absl::Now());
 
   // Signals that a received layer's host buffers hold device-layout bytes,
   // i.e. the layer has arrived and, if needed, been tiled in place.
@@ -584,6 +616,20 @@ class WeightSynchronizerBase : public tpu_raiden::RaidenManagerBase {
   // Marks the host staging buffers of all layers as holding logical-layout
   // bytes, so that the next H2d() tiles them.
   void MarkHostBufferUntiled() ABSL_LOCKS_EXCLUDED(tile_ready_mu_);
+
+  // True when pushes must record peer control endpoints: the transport
+  // required PSP-TCP when this engine was constructed.
+  bool psp_peer_channels_required() const {
+    return peregrine_channel_client_ != nullptr;
+  }
+  // Creates and caches the key-exchange channels, keyed by listener endpoint.
+  // Non-null iff psp_tcp_required() held at construction.
+  const std::unique_ptr<GrpcControlPipeClient> peregrine_channel_client_;
+  mutable absl::Mutex peer_control_endpoints_mu_;
+  // Listener endpoint of each data-plane peer, keyed by the peer endpoint
+  // exactly as the push APIs name it.
+  absl::flat_hash_map<std::string, std::string> peer_control_endpoints_
+      ABSL_GUARDED_BY(peer_control_endpoints_mu_);
 
   std::unique_ptr<tpu_raiden::NumaThreadPool> h2d_pool_;
   absl_nonnull std::unique_ptr<tpu_raiden::NumaThreadPool> push_pool_;
@@ -647,6 +693,8 @@ class WeightSynchronizerBase : public tpu_raiden::RaidenManagerBase {
   void WaitForInFlightD2h() const ABSL_LOCKS_EXCLUDED(explicit_d2h_mu_);
   absl::Status WaitForAllExplicitD2h() const
       ABSL_LOCKS_EXCLUDED(explicit_d2h_mu_);
+  xla::Future<> ExplicitD2hReadyFuture(size_t layer_idx) const
+      ABSL_LOCKS_EXCLUDED(explicit_d2h_mu_);
   absl::Status CheckNoActiveH2hPushes(absl::string_view caller) const
       ABSL_LOCKS_EXCLUDED(metrics_mu_);
   void ClearExplicitD2hState() ABSL_LOCKS_EXCLUDED(explicit_d2h_mu_);
@@ -663,6 +711,32 @@ class WeightSynchronizerBase : public tpu_raiden::RaidenManagerBase {
   // references point into `request`.
   absl::StatusOr<std::vector<ShardPushSchedule>> ResolveShardPushSchedules(
       const tpu_sync::rpc::StartTransferRequest& request);
+  // Returns the data-plane peers BuildLayerPushTasks() creates tasks for:
+  // the peers of every entry of |request|'s local shard schedules. May contain
+  // duplicates.
+  absl::StatusOr<std::vector<std::string>> PushSchedulePeers(
+      const tpu_sync::rpc::StartTransferRequest& request);
+  // Records, for every data-plane peer in |peers|, the listener endpoint
+  // |request|.peer_control_endpoints names for it, so that
+  // GetPeregrineChannel() can reach the peer's PeregrineService. Thread-safe.
+  //
+  // When PSP-TCP is not required, records nothing and returns OK. Otherwise
+  // only |request|'s own map counts, never what an earlier request recorded:
+  // FailedPrecondition names every peer it has no entry for, and
+  // InvalidArgument a peer with an empty endpoint. Nothing is recorded on
+  // error.
+  //
+  // A recorded endpoint stays until a later call names the peer again, which
+  // replaces it.
+  //
+  // PushWeightsResharded() does this itself, from its request. PushWeights()
+  // cannot (it has no request), so the listener does it before it calls
+  // PushWeights().
+  absl::Status RecordPeerControlEndpoints(
+      const std::vector<std::string>& peers,
+      const tpu_sync::rpc::StartTransferRequest& request)
+      ABSL_LOCKS_EXCLUDED(peer_control_endpoints_mu_);
+
   // Expands `request`'s shard_push_schedules into per-layer push tasks.
   absl::StatusOr<std::vector<std::vector<transport::BufferPushTask>>>
   BuildLayerPushTasks(const tpu_sync::rpc::StartTransferRequest& request);
@@ -692,7 +766,7 @@ class WeightSynchronizerBase : public tpu_raiden::RaidenManagerBase {
   // OnLayerDataReceived(); preserved across UnbindWeights() so a subsequent
   // skip_d2h=true push can detect layout mismatches.
   mutable absl::Mutex explicit_d2h_mu_;
-  std::vector<std::shared_ptr<LayerTileReady>> explicit_d2h_ready_
+  std::vector<xla::Future<>> explicit_d2h_ready_
       ABSL_GUARDED_BY(explicit_d2h_mu_);
   std::vector<std::optional<bool>> explicit_d2h_skip_tiling_
       ABSL_GUARDED_BY(explicit_d2h_mu_);

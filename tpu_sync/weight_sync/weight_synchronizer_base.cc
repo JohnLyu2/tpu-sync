@@ -46,10 +46,12 @@
 #include "absl/strings/numbers.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_join.h"
+#include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
 #include "absl/types/span.h"
+#include "grpcpp/channel.h"
 #include "peregrine/src/api/v1/rate_limiter.h"
 #include "xla/future.h"
 #include "xla/layout.h"
@@ -57,6 +59,8 @@
 #include "xla/shape_util.h"
 #include "xla/tsl/platform/errors.h"
 #include "xla/tsl/platform/statusor.h"
+#include "tpu_sync/common/control_pipe/control_pipe_types.h"
+#include "tpu_sync/common/control_pipe/grpc_control_pipe.h"
 #include "tpu_sync/common/trace.h"
 #include "tpu_sync/core/host_memory_allocator.h"
 #include "tpu_sync/core/numa_thread_pool.h"
@@ -93,6 +97,32 @@ std::vector<transport::ShardInfo> BuildDefaultShards(size_t num_shards) {
   }
   return shards;
 }
+
+// Bound of the reuse cache of the client that creates PSP-TCP key-exchange
+// channels. An evicted channel is created again on the next lookup; the
+// cost of a bound that is too small is re-created channels, not failures.
+// TODO(justinlu): Provisional; derive it from a production fan-out figure.
+constexpr size_t kMaxCachedPeerControlChannels = 1024;
+
+std::unique_ptr<GrpcControlPipeClient> CreatePeregrineChannelClient() {
+  ControlPipeConfig config;
+  config.backend_type = ControlPipeBackendType::kGrpc;
+  config.max_cached_grpc_stubs = kMaxCachedPeerControlChannels;
+  return std::make_unique<GrpcControlPipeClient>(config);
+}
+
+// Returns the data-plane peers |entry| pushes to: dst_peers when non-empty,
+// otherwise the deprecated dst_peer when set.
+std::vector<std::string> PushEntryPeers(
+    const tpu_sync::rpc::ShardPushEntryProto& entry) {
+  std::vector<std::string> peers;
+  if (!entry.dst_peers().empty()) {
+    peers.assign(entry.dst_peers().begin(), entry.dst_peers().end());
+  } else if (!entry.dst_peer().empty()) {
+    peers.push_back(entry.dst_peer());
+  }
+  return peers;
+}
 }  // namespace
 
 WeightSynchronizerBase::WeightSynchronizerBase(
@@ -108,6 +138,8 @@ WeightSynchronizerBase::WeightSynchronizerBase(
           raiden::DetectNumaNodes(layer_buffers), GetLocalHostNicAddresses(),
           /*socket_only_transport=*/true),
       auto_h2d_(auto_h2d),
+      peregrine_channel_client_(
+          psp_tcp_required() ? CreatePeregrineChannelClient() : nullptr),
       push_pool_(std::make_unique<tpu_raiden::NumaThreadPool>(
           std::max(parallelism_, 4))),
       shard_pool_(std::make_unique<tpu_raiden::NumaThreadPool>(
@@ -275,6 +307,8 @@ WeightSynchronizerBase::WeightSynchronizerBase(
           parallelism, bind_ip, std::move(numa_nodes), std::move(host_nics),
           /*socket_only_transport=*/true),
       auto_h2d_(auto_h2d),
+      peregrine_channel_client_(
+          psp_tcp_required() ? CreatePeregrineChannelClient() : nullptr),
       push_pool_(std::make_unique<tpu_raiden::NumaThreadPool>(
           std::max(parallelism_, 4))),
       shard_pool_(std::make_unique<tpu_raiden::NumaThreadPool>(
@@ -645,14 +679,14 @@ raiden::PjRtCopyFuture RunOnCopySuccess(raiden::PjRtCopyFuture copy,
 
 void WeightSynchronizerBase::ClearExplicitD2hState() {
   absl::MutexLock lock(explicit_d2h_mu_);
-  explicit_d2h_ready_.assign(num_layers_, nullptr);
+  explicit_d2h_ready_.assign(num_layers_, xla::Future<>());
   explicit_d2h_skip_tiling_.assign(num_layers_, std::nullopt);
 }
 
 void WeightSynchronizerBase::ClearExplicitD2hLayer(size_t layer_idx) {
   absl::MutexLock lock(explicit_d2h_mu_);
   if (layer_idx < explicit_d2h_ready_.size()) {
-    explicit_d2h_ready_[layer_idx] = nullptr;
+    explicit_d2h_ready_[layer_idx] = xla::Future<>();
   }
   if (layer_idx < explicit_d2h_skip_tiling_.size()) {
     explicit_d2h_skip_tiling_[layer_idx] = std::nullopt;
@@ -695,51 +729,95 @@ absl::Status WeightSynchronizerBase::CheckNoActiveH2hPushes(
       "next sync."));
 }
 
-absl::Status WeightSynchronizerBase::WaitForExplicitD2h(
+xla::Future<> WeightSynchronizerBase::ExplicitD2hReadyFuture(
     size_t layer_idx) const {
-  std::shared_ptr<LayerTileReady> ready;
-  {
-    absl::MutexLock lock(explicit_d2h_mu_);
-    if (layer_idx < explicit_d2h_ready_.size()) {
-      ready = explicit_d2h_ready_[layer_idx];
-    }
+  absl::MutexLock lock(explicit_d2h_mu_);
+  if (layer_idx < explicit_d2h_ready_.size()) {
+    return explicit_d2h_ready_[layer_idx];
   }
-  if (ready != nullptr) {
-    return ready->Wait();
-  }
-  return absl::OkStatus();
+  return xla::Future<>();
 }
 
 absl::Status WeightSynchronizerBase::WaitForAllExplicitD2h() const {
-  std::vector<std::shared_ptr<LayerTileReady>> ready_list;
+  std::vector<xla::Future<>> ready_list;
   {
     absl::MutexLock lock(explicit_d2h_mu_);
     ready_list = explicit_d2h_ready_;
   }
-  for (const std::shared_ptr<LayerTileReady>& ready : ready_list) {
-    if (ready != nullptr) {
-      ABSL_RETURN_IF_ERROR(ready->Wait());
+  for (const xla::Future<>& ready : ready_list) {
+    if (ready.IsValid()) {
+      ABSL_RETURN_IF_ERROR(ready.Await());
     }
   }
   return absl::OkStatus();
 }
 
-absl::StatusOr<const uint8_t*> WeightSynchronizerBase::WaitAndGetHostBufferPtr(
-    size_t layer_idx, size_t shard_idx) const {
-  if (layer_idx >= num_layers_ || shard_idx >= num_shards_) {
+namespace {
+
+absl::Status ValidateLocalShardIndex(const tpu_raiden::StagingArena& layers,
+                                     size_t layer_idx, size_t local_shard_idx) {
+  if (layer_idx >= layers.size()) {
     return absl::OutOfRangeError(
         absl::StrCat("Host buffer index out of range: layer_idx=", layer_idx,
-                     " (num_layers=", num_layers_, "), shard_idx=", shard_idx,
-                     " (num_shards=", num_shards_, ")"));
+                     " (num_layers=", layers.size(),
+                     "), local_shard_idx=", local_shard_idx));
   }
-  ABSL_RETURN_IF_ERROR(WaitForExplicitD2h(layer_idx));
-  const uint8_t* host_ptr = layers_[layer_idx].shards[shard_idx].host_ptr;
-  if (host_ptr == nullptr) {
-    return absl::InternalError(
-        absl::StrCat("Host buffer pointer is null for layer_idx=", layer_idx,
-                     ", shard_idx=", shard_idx));
+  if (local_shard_idx >= layers[layer_idx].shards.size()) {
+    return absl::OutOfRangeError(
+        absl::StrCat("Host buffer index out of range: layer_idx=", layer_idx,
+                     ", local_shard_idx=", local_shard_idx,
+                     " (num_shards=", layers[layer_idx].shards.size(), ")"));
   }
-  return host_ptr;
+  return absl::OkStatus();
+}
+
+template <typename Byte>
+xla::Future<absl::Span<Byte>> MakeLocalHostBufferFuture(
+    const tpu_raiden::StagingArena& layers, size_t layer_idx,
+    size_t local_shard_idx,
+    absl::AnyInvocable<xla::Future<>() const> get_ready) {
+  if (absl::Status status =
+          ValidateLocalShardIndex(layers, layer_idx, local_shard_idx);
+      !status.ok()) {
+    return xla::Future<absl::Span<Byte>>(std::move(status));
+  }
+  const tpu_raiden::ShardBufferInfoBase& shard =
+      layers[layer_idx].shards[local_shard_idx];
+  if (shard.host_ptr == nullptr) {
+    return xla::Future<absl::Span<Byte>>(absl::FailedPreconditionError(
+        absl::StrCat("layer ", layer_idx, " local shard ", local_shard_idx,
+                     " has no host buffer")));
+  }
+  absl::Span<Byte> span(const_cast<Byte*>(shard.host_ptr), shard.host_size);
+  xla::Future<> ready = get_ready();
+  if (!ready.IsValid()) {
+    return xla::Future<absl::Span<Byte>>(span);
+  }
+  if (ready.IsReady()) {
+    const absl::Status& status = ready.Await();
+    return status.ok() ? xla::Future<absl::Span<Byte>>(span)
+                       : xla::Future<absl::Span<Byte>>(status);
+  }
+  return ready.MapTo(span);
+}
+
+}  // namespace
+
+xla::Future<absl::Span<const uint8_t>>
+WeightSynchronizerBase::GetHostBufferWithLocalIndex(
+    size_t layer_idx, size_t local_shard_idx) const {
+  return MakeLocalHostBufferFuture<const uint8_t>(
+      layers_, layer_idx, local_shard_idx,
+      [this, layer_idx]() { return ExplicitD2hReadyFuture(layer_idx); });
+}
+
+xla::Future<absl::Span<uint8_t>>
+WeightSynchronizerBase::GetHostBufferWithLocalIndex(size_t layer_idx,
+                                                    size_t local_shard_idx) {
+  // The span views manager-owned mutable staging memory.
+  return MakeLocalHostBufferFuture<uint8_t>(
+      layers_, layer_idx, local_shard_idx,
+      [this, layer_idx]() { return ExplicitD2hReadyFuture(layer_idx); });
 }
 
 size_t WeightSynchronizerBase::LayerDeviceBytes(size_t layer_idx) const {
@@ -1241,10 +1319,14 @@ absl::StatusOr<raiden::PjRtCopyFuture> WeightSynchronizerBase::D2h(
     metrics_.last_detiling_time_ms = 0.0;
     metrics_.last_detiled_bytes = 0;
   }
-  std::vector<std::shared_ptr<LayerTileReady>> layer_ready;
+  std::vector<xla::Promise<>> layer_promises;
+  std::vector<xla::Future<>> layer_ready;
+  layer_promises.reserve(num_layers_);
   layer_ready.reserve(num_layers_);
   for (size_t l = 0; l < num_layers_; ++l) {
-    layer_ready.push_back(std::make_shared<LayerTileReady>());
+    auto [promise, future] = xla::MakePromise();
+    layer_promises.push_back(std::move(promise));
+    layer_ready.push_back(std::move(future));
   }
   {
     absl::MutexLock lock(explicit_d2h_mu_);
@@ -1261,8 +1343,8 @@ absl::StatusOr<raiden::PjRtCopyFuture> WeightSynchronizerBase::D2h(
   absl::Status schedule_error;
   auto partial_cleanup = absl::MakeCleanup([&]() {
     if (!schedule_error.ok()) {
-      for (size_t l = scheduled_layers; l < layer_ready.size(); ++l) {
-        layer_ready[l]->Set(schedule_error);
+      for (size_t l = scheduled_layers; l < layer_promises.size(); ++l) {
+        layer_promises[l].Set(schedule_error);
       }
       if (!layer_futures.empty()) {
         TrackInFlightD2h(raiden::JoinPjRtCopyFutures(layer_futures).future);
@@ -1279,19 +1361,18 @@ absl::StatusOr<raiden::PjRtCopyFuture> WeightSynchronizerBase::D2h(
       return schedule_error;
     }
     ++scheduled_layers;
-    std::shared_ptr<LayerTileReady> ready = layer_ready[layer_idx];
     if (layer_copy->future.IsValid()) {
       auto [promise, gated_future] = xla::MakePromise();
       std::move(layer_copy->future)
-          .OnReady([ready = std::move(ready),
+          .OnReady([layer_promise = std::move(layer_promises[layer_idx]),
                     promise = std::move(promise)](absl::Status s) mutable {
-            ready->Set(s);
+            layer_promise.Set(s);
             promise.Set(std::move(s));
           });
       layer_futures.emplace_back(std::move(gated_future),
                                  raiden::BufferHolders{});
     } else {
-      ready->Set(absl::OkStatus());
+      layer_promises[layer_idx].Set(absl::OkStatus());
       layer_futures.push_back(*std::move(layer_copy));
     }
   }
@@ -1357,6 +1438,70 @@ absl::Status WeightSynchronizerBase::PushWeightsLocal(
     TF_RETURN_IF_ERROR(H2hWriteDirect(peer, weights_block_id).status());
   }
   return absl::OkStatus();
+}
+
+absl::Status WeightSynchronizerBase::RecordPeerControlEndpoints(
+    const std::vector<std::string>& peers,
+    const tpu_sync::rpc::StartTransferRequest& request) {
+  if (!psp_peer_channels_required()) return absl::OkStatus();
+
+  std::vector<std::string> unique_peers = peers;
+  std::sort(unique_peers.begin(), unique_peers.end());
+  unique_peers.erase(std::unique(unique_peers.begin(), unique_peers.end()),
+                     unique_peers.end());
+  const auto& endpoints = request.peer_control_endpoints();
+  std::vector<absl::string_view> unmapped_peers;
+  for (const std::string& peer : unique_peers) {
+    if (!endpoints.contains(peer)) unmapped_peers.push_back(peer);
+  }
+  if (!unmapped_peers.empty()) {
+    return absl::FailedPreconditionError(absl::StrCat(
+        "PSP-TCP is required but StartTransferRequest.peer_control_endpoints "
+        "has no listener endpoint for data-plane peer(s): ",
+        absl::StrJoin(unmapped_peers, ", ")));
+  }
+
+  for (const std::string& peer : unique_peers) {
+    if (endpoints.at(peer).empty()) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "StartTransferRequest.peer_control_endpoints has an empty listener "
+          "endpoint for data-plane peer '",
+          peer, "'"));
+    }
+  }
+  absl::MutexLock lock(peer_control_endpoints_mu_);
+  for (const std::string& peer : unique_peers) {
+    peer_control_endpoints_.insert_or_assign(peer, endpoints.at(peer));
+  }
+  return absl::OkStatus();
+}
+
+std::shared_ptr<grpc::Channel> WeightSynchronizerBase::GetPeregrineChannel(
+    absl::string_view peer) {
+  if (peregrine_channel_client_ == nullptr) return nullptr;
+  std::string endpoint;
+  {
+    absl::MutexLock lock(peer_control_endpoints_mu_);
+    auto it = peer_control_endpoints_.find(peer);
+    if (it != peer_control_endpoints_.end()) endpoint = it->second;
+  }
+  if (endpoint.empty()) {
+    LOG_EVERY_N_SEC(ERROR, 10)
+        << "No listener endpoint is recorded for data-plane peer '" << peer
+        << "'; the PSP-TCP connection to it will fail";
+    return nullptr;
+  }
+  absl::StatusOr<std::shared_ptr<grpc::Channel>> channel =
+      peregrine_channel_client_->GetOrCreateChannel(endpoint);
+  if (!channel.ok()) {
+    LOG_EVERY_N_SEC(ERROR, 10)
+        << "Cannot create the PSP-TCP key-exchange channel to listener "
+           "endpoint '"
+        << endpoint << "' of data-plane peer '" << peer
+        << "': " << channel.status();
+    return nullptr;
+  }
+  return *std::move(channel);
 }
 
 absl::Status WeightSynchronizerBase::PushWeightsResharded(
@@ -1469,6 +1614,23 @@ WeightSynchronizerBase::ResolveShardPushSchedules(
   return shard_schedules;
 }
 
+absl::StatusOr<std::vector<std::string>>
+WeightSynchronizerBase::PushSchedulePeers(
+    const tpu_sync::rpc::StartTransferRequest& request) {
+  ABSL_ASSIGN_OR_RETURN(const std::vector<ShardPushSchedule> shard_schedules,
+                        ResolveShardPushSchedules(request));
+  std::vector<std::string> peers;
+  for (const ShardPushSchedule& shard_schedule : shard_schedules) {
+    for (const tpu_sync::rpc::ShardPushEntryProto& entry :
+         shard_schedule.schedule.entries()) {
+      std::vector<std::string> entry_peers = PushEntryPeers(entry);
+      peers.insert(peers.end(), std::make_move_iterator(entry_peers.begin()),
+                   std::make_move_iterator(entry_peers.end()));
+    }
+  }
+  return peers;
+}
+
 absl::StatusOr<std::vector<std::vector<transport::BufferPushTask>>>
 WeightSynchronizerBase::BuildLayerPushTasks(
     const tpu_sync::rpc::StartTransferRequest& request) {
@@ -1533,12 +1695,7 @@ WeightSynchronizerBase::BuildLayerPushTasks(
       }
       size_t shard_host_size = layers_[layer_idx_to_use].shards[i].host_size;
 
-      std::vector<std::string> peers;
-      if (!entry.dst_peers().empty()) {
-        peers.assign(entry.dst_peers().begin(), entry.dst_peers().end());
-      } else if (!entry.dst_peer().empty()) {
-        peers.push_back(entry.dst_peer());
-      }
+      const std::vector<std::string> peers = PushEntryPeers(entry);
       size_t dst_shard_idx = entry.dst_shard_idx();
       size_t count = entry.count() > 0 ? entry.count() : 1;
       size_t src_stride = entry.src_stride_bytes();
@@ -1660,6 +1817,12 @@ absl::Status WeightSynchronizerBase::PushWeightsReshardedLocal(
       BuildLayerPushTasks(request));
   double staging_time_ms =
       absl::ToDoubleMilliseconds(absl::Now() - staging_start);
+
+  if (psp_peer_channels_required()) {
+    ABSL_ASSIGN_OR_RETURN(const std::vector<std::string> push_peers,
+                          PushSchedulePeers(request));
+    ABSL_RETURN_IF_ERROR(RecordPeerControlEndpoints(push_peers, request));
+  }
 
   bool already_completed = false;
   bool has_device_buffers = false;
@@ -1786,7 +1949,7 @@ absl::Status WeightSynchronizerBase::PushWeightsReshardedLocal(
   const bool sync_explicit_d2h =
       request.skip_d2h() &&
       request.host_tiling_mode() != tpu_sync::rpc::HOST_TILING_MODE_PRE_TILED;
-  std::vector<std::shared_ptr<LayerTileReady>> explicit_d2h_ready;
+  std::vector<xla::Future<>> explicit_d2h_ready;
   std::vector<std::optional<bool>> staged_skip_tiling;
   bool needs_per_layer_staging_sync = false;
   if (sync_explicit_d2h) {
@@ -1799,8 +1962,8 @@ absl::Status WeightSynchronizerBase::PushWeightsReshardedLocal(
     staged_skip_tiling.resize(num_layers_);
     for (size_t l = 0; l < num_layers_; ++l) {
       if (tasks_by_layer[l].empty()) continue;
-      if ((explicit_d2h_ready[l] != nullptr &&
-           !explicit_d2h_ready[l]->IsSet()) ||
+      if ((explicit_d2h_ready[l].IsValid() &&
+           !explicit_d2h_ready[l].IsReady()) ||
           (staged_skip_tiling[l].has_value() &&
            *staged_skip_tiling[l] != planned_skip_tiling[l])) {
         needs_per_layer_staging_sync = true;
@@ -1880,14 +2043,14 @@ absl::Status WeightSynchronizerBase::PushWeightsReshardedLocal(
       }
       const auto& layer_tasks = tasks_by_layer[l];
       if (sync_explicit_d2h && !layer_tasks.empty()) {
-        if (explicit_d2h_ready[l] != nullptr) {
-          if (!explicit_d2h_ready[l]->IsSet()) {
+        if (explicit_d2h_ready[l].IsValid()) {
+          if (!explicit_d2h_ready[l].IsReady()) {
             schedule_push(std::exchange(group_tasks, {}));
           }
           absl::Time d2h_wait_start = ABSL_PREDICT_FALSE(diag_vlog)
                                           ? absl::Now()
                                           : absl::InfinitePast();
-          ABSL_RETURN_IF_ERROR(explicit_d2h_ready[l]->Wait());
+          ABSL_RETURN_IF_ERROR(explicit_d2h_ready[l].Await());
           if (ABSL_PREDICT_FALSE(diag_vlog)) {
             d2h_wait_duration += (absl::Now() - d2h_wait_start);
           }
@@ -2716,127 +2879,67 @@ void WeightSynchronizerBase::ForgetPushProgress(uint64_t uuid) {
   }
 }
 
-uint8_t* WeightSynchronizerBase::GetHostPointer(size_t layer_idx,
-                                                size_t shard_idx) {
-  if (layer_idx >= layers_.size() || layers_[layer_idx].shards.empty()) {
-    return nullptr;
+absl::StatusOr<absl::Span<const uint8_t>> WeightSynchronizerBase::GetHostBuffer(
+    size_t layer_idx, size_t shard_idx) const {
+  if (layer_idx >= layers_.size()) {
+    return absl::OutOfRangeError(absl::StrCat("layer_idx ", layer_idx,
+                                              " out of range: ", layers_.size(),
+                                              " host layers"));
   }
-  size_t local_idx = shard_idx % layers_[layer_idx].shards.size();
-  if (!local_shard_indices_.empty()) {
-    auto it =
-        std::find(local_shard_indices_.begin(), local_shard_indices_.end(),
-                  static_cast<int>(shard_idx));
-    if (it != local_shard_indices_.end()) {
-      local_idx = std::distance(local_shard_indices_.begin(), it);
-    } else if (!global_shard_indices_.empty()) {
-      auto git =
-          std::find(global_shard_indices_.begin(), global_shard_indices_.end(),
-                    static_cast<int64_t>(shard_idx));
-      if (git != global_shard_indices_.end()) {
-        local_idx = std::distance(global_shard_indices_.begin(), git);
+  if (layers_[layer_idx].shards.empty()) {
+    return absl::OutOfRangeError(absl::StrCat("shard_idx ", shard_idx,
+                                              " out of range: layer ",
+                                              layer_idx, " has no shards"));
+  }
+  std::optional<size_t> local_idx;
+  if (local_shard_indices_.empty() && global_shard_indices_.empty()) {
+    local_idx = shard_idx % layers_[layer_idx].shards.size();
+  } else {
+    if (!local_shard_indices_.empty()) {
+      auto it = std::find_if(
+          local_shard_indices_.begin(), local_shard_indices_.end(),
+          [shard_idx](int idx) { return std::cmp_equal(idx, shard_idx); });
+      if (it != local_shard_indices_.end()) {
+        local_idx = static_cast<size_t>(
+            std::distance(local_shard_indices_.begin(), it));
       }
     }
-  } else if (!global_shard_indices_.empty()) {
-    auto it =
-        std::find(global_shard_indices_.begin(), global_shard_indices_.end(),
-                  static_cast<int64_t>(shard_idx));
-    if (it != global_shard_indices_.end()) {
-      local_idx = std::distance(global_shard_indices_.begin(), it);
-    }
-  }
-  return const_cast<uint8_t*>(layers_[layer_idx].shards[local_idx].host_ptr);
-}
-
-size_t WeightSynchronizerBase::GetHostSize(size_t layer_idx, size_t shard_idx) {
-  if (layer_idx >= layers_.size() || layers_[layer_idx].shards.empty()) {
-    return 0;
-  }
-  size_t local_idx = shard_idx % layers_[layer_idx].shards.size();
-  if (!local_shard_indices_.empty()) {
-    auto it =
-        std::find(local_shard_indices_.begin(), local_shard_indices_.end(),
-                  static_cast<int>(shard_idx));
-    if (it != local_shard_indices_.end()) {
-      local_idx = std::distance(local_shard_indices_.begin(), it);
-    } else if (!global_shard_indices_.empty()) {
-      auto git =
-          std::find(global_shard_indices_.begin(), global_shard_indices_.end(),
-                    static_cast<int64_t>(shard_idx));
+    if (!local_idx.has_value() && !global_shard_indices_.empty()) {
+      auto git = std::find_if(
+          global_shard_indices_.begin(), global_shard_indices_.end(),
+          [shard_idx](int64_t idx) { return std::cmp_equal(idx, shard_idx); });
       if (git != global_shard_indices_.end()) {
-        local_idx = std::distance(global_shard_indices_.begin(), git);
+        local_idx = static_cast<size_t>(
+            std::distance(global_shard_indices_.begin(), git));
       }
     }
-  } else if (!global_shard_indices_.empty()) {
-    auto it =
-        std::find(global_shard_indices_.begin(), global_shard_indices_.end(),
-                  static_cast<int64_t>(shard_idx));
-    if (it != global_shard_indices_.end()) {
-      local_idx = std::distance(global_shard_indices_.begin(), it);
+    // Match ResolveShardPushSchedules: an empty local_shard_indices_ denotes
+    // the identity mapping [0, shards.size()), checked after
+    // global_shard_indices_ so global entries take precedence over overlapping
+    // local slots (e.g., global {0, 2, 4, 6} maps 2 -> slot 1).
+    if (!local_idx.has_value() && local_shard_indices_.empty() &&
+        shard_idx < layers_[layer_idx].shards.size()) {
+      local_idx = shard_idx;
+    }
+    if (!local_idx.has_value()) {
+      return absl::OutOfRangeError(absl::StrCat(
+          "shard_idx ", shard_idx,
+          " is not mapped to any local or global shard index on layer ",
+          layer_idx));
     }
   }
-  return layers_[layer_idx].shards[local_idx].host_size;
-}
-
-const uint8_t* WeightSynchronizerBase::GetHostPointer(size_t layer_idx,
-                                                      size_t shard_idx) const {
-  if (layer_idx >= layers_.size() || layers_[layer_idx].shards.empty()) {
-    return nullptr;
+  if (*local_idx >= layers_[layer_idx].shards.size()) {
+    return absl::OutOfRangeError(
+        absl::StrCat("shard_idx ", shard_idx, " maps to local slot ",
+                     *local_idx, " which is out of range for layer ", layer_idx,
+                     " (", layers_[layer_idx].shards.size(), " local shards)"));
   }
-  size_t local_idx = shard_idx % layers_[layer_idx].shards.size();
-  if (!local_shard_indices_.empty()) {
-    auto it =
-        std::find(local_shard_indices_.begin(), local_shard_indices_.end(),
-                  static_cast<int>(shard_idx));
-    if (it != local_shard_indices_.end()) {
-      local_idx = std::distance(local_shard_indices_.begin(), it);
-    } else if (!global_shard_indices_.empty()) {
-      auto git =
-          std::find(global_shard_indices_.begin(), global_shard_indices_.end(),
-                    static_cast<int64_t>(shard_idx));
-      if (git != global_shard_indices_.end()) {
-        local_idx = std::distance(global_shard_indices_.begin(), git);
-      }
-    }
-  } else if (!global_shard_indices_.empty()) {
-    auto it =
-        std::find(global_shard_indices_.begin(), global_shard_indices_.end(),
-                  static_cast<int64_t>(shard_idx));
-    if (it != global_shard_indices_.end()) {
-      local_idx = std::distance(global_shard_indices_.begin(), it);
-    }
+  const ShardBufferInfoBase& shard = layers_[layer_idx].shards[*local_idx];
+  if (shard.host_ptr == nullptr) {
+    return absl::FailedPreconditionError(absl::StrCat(
+        "layer ", layer_idx, " shard ", shard_idx, " has no host buffer"));
   }
-  return layers_[layer_idx].shards[local_idx].host_ptr;
-}
-
-size_t WeightSynchronizerBase::GetHostSize(size_t layer_idx,
-                                           size_t shard_idx) const {
-  if (layer_idx >= layers_.size() || layers_[layer_idx].shards.empty()) {
-    return 0;
-  }
-  size_t local_idx = shard_idx % layers_[layer_idx].shards.size();
-  if (!local_shard_indices_.empty()) {
-    auto it =
-        std::find(local_shard_indices_.begin(), local_shard_indices_.end(),
-                  static_cast<int>(shard_idx));
-    if (it != local_shard_indices_.end()) {
-      local_idx = std::distance(local_shard_indices_.begin(), it);
-    } else if (!global_shard_indices_.empty()) {
-      auto git =
-          std::find(global_shard_indices_.begin(), global_shard_indices_.end(),
-                    static_cast<int64_t>(shard_idx));
-      if (git != global_shard_indices_.end()) {
-        local_idx = std::distance(global_shard_indices_.begin(), git);
-      }
-    }
-  } else if (!global_shard_indices_.empty()) {
-    auto it =
-        std::find(global_shard_indices_.begin(), global_shard_indices_.end(),
-                  static_cast<int64_t>(shard_idx));
-    if (it != global_shard_indices_.end()) {
-      local_idx = std::distance(global_shard_indices_.begin(), it);
-    }
-  }
-  return layers_[layer_idx].shards[local_idx].host_size;
+  return absl::Span<const uint8_t>(shard.host_ptr, shard.host_size);
 }
 
 void WeightSynchronizerBase::SetTestOnlyRateLimiters(

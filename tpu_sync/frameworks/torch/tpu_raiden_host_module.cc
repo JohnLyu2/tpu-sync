@@ -18,6 +18,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "nanobind/nanobind.h"
@@ -25,27 +26,22 @@
 #include "nanobind/stl/string.h"
 #include "nanobind/stl/vector.h"
 #include "absl/status/status.h"
+#include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
+#include "absl/types/span.h"
 #include "tpu_sync/core/raw_transfer_core.h"
 #include "tpu_sync/frameworks/torch/pool_layout_nanobind.h"
 #include "tpu_sync/kv_cache/kv_cache_manager_with_transfer.h"
 #include "tpu_sync/rpc/raiden_service.pb.h"
 #include "tpu_sync/transport/block_transport.h"
+#include "tpu_sync/transport/peer_endpoint.h"
 
 namespace nb = nanobind;
 
 namespace tpu_raiden {
 namespace {
-
-std::string FormatAddressWithPort(absl::string_view ip, int port) {
-  if (ip.find(':') != absl::string_view::npos && !ip.empty() &&
-      ip.front() != '[') {
-    return absl::StrCat("[", ip, "]:", port);
-  }
-  return absl::StrCat(ip, ":", port);
-}
 
 // Test/library role configuration of KVCacheManagerWithTransfer; not part of
 // the TPU serving path (scaffolding ledger A.4 classification; exported to
@@ -67,14 +63,21 @@ class HostKVCacheManager : public KVCacheManagerWithTransfer {
   std::string transfer_address() const {
     std::optional<int> port = base_->local_port();
     if (!port.has_value()) return "";
-    return FormatAddressWithPort(base_->local_ip(), *port);
+    return transport::FormatIpPort(base_->local_ip(), *port);
   }
 
-  absl::Status PushRegisteredPlan(uint64_t uuid, const std::string& peer,
+  std::string peregrine_transfer_address() const {
+    const int port = base_->peregrine_local_port();
+    if (port <= 0) return "";
+    return transport::FormatIpPort(base_->local_ip(), port);
+  }
+
+  absl::Status PushRegisteredPlan(uint64_t uuid,
+                                  const transport::PeerEndpoint& peer,
                                   const std::vector<int>& src_block_ids,
                                   const std::vector<int>& dst_block_ids,
                                   int layer_idx, int parallelism) {
-    if (peer.empty()) {
+    if (peer.data.empty()) {
       return absl::InvalidArgumentError("peer must not be empty");
     }
     if (src_block_ids.empty()) {
@@ -103,17 +106,17 @@ class HostKVCacheManager : public KVCacheManagerWithTransfer {
       return absl::InvalidArgumentError("block_id must be non-negative");
     }
     const size_t block_bytes = base_->block_bytes(layer_idx);
-    const size_t host_size = base_->GetHostSize(layer_idx, shard_idx);
-    const uint8_t* base = base_->GetHostPointer(layer_idx, shard_idx);
-    if (base == nullptr) {
-      return absl::OutOfRangeError("layer or shard index out of range");
-    }
+    ABSL_ASSIGN_OR_RETURN(
+        absl::Span<const uint8_t> host_buffer,
+        std::as_const(*base_).GetHostBuffer(layer_idx, shard_idx));
+    const size_t host_size = host_buffer.size();
     const size_t block = static_cast<size_t>(block_id);
     if (block_bytes == 0 || block > host_size / block_bytes ||
-        block * block_bytes + block_bytes > host_size) {
+        host_size - block * block_bytes < block_bytes) {
       return absl::OutOfRangeError("block range exceeds host buffer");
     }
-    const char* ptr = reinterpret_cast<const char*>(base + block * block_bytes);
+    const char* ptr =
+        reinterpret_cast<const char*>(host_buffer.data() + block * block_bytes);
     return std::string(ptr, block_bytes);
   }
 
@@ -129,17 +132,16 @@ class HostKVCacheManager : public KVCacheManagerWithTransfer {
           absl::StrCat("payload size must equal block size: got ",
                        payload.size(), ", expected ", block_bytes));
     }
-    const size_t host_size = base_->GetHostSize(layer_idx, shard_idx);
-    uint8_t* base = base_->GetHostPointer(layer_idx, shard_idx);
-    if (base == nullptr) {
-      return absl::OutOfRangeError("layer or shard index out of range");
-    }
+    ABSL_ASSIGN_OR_RETURN(absl::Span<uint8_t> host_buffer,
+                          base_->GetHostBuffer(layer_idx, shard_idx));
+    const size_t host_size = host_buffer.size();
     const size_t block = static_cast<size_t>(block_id);
     if (block_bytes == 0 || block > host_size / block_bytes ||
-        block * block_bytes + block_bytes > host_size) {
+        host_size - block * block_bytes < block_bytes) {
       return absl::OutOfRangeError("block range exceeds host buffer");
     }
-    std::memcpy(base + block * block_bytes, payload.data(), block_bytes);
+    std::memcpy(host_buffer.data() + block * block_bytes, payload.data(),
+                block_bytes);
     return absl::OkStatus();
   }
 };
@@ -223,6 +225,8 @@ NB_MODULE(_tpu_raiden_host, m) {
           },
           nb::arg("block_array_idx"))
       .def_prop_ro("transfer_address", &HostKVCacheManager::transfer_address)
+      .def_prop_ro("peregrine_transfer_address",
+                   &HostKVCacheManager::peregrine_transfer_address)
       .def(
           "map_shared_memory",
           [](HostKVCacheManager& self, uintptr_t mapped_address,
@@ -251,6 +255,7 @@ NB_MODULE(_tpu_raiden_host, m) {
                nb::dict d;
                d["endpoint"] = ep.endpoint;
                d["shards"] = ep.shards;
+               d["peregrine_endpoint"] = ep.peregrine_endpoint;
                py_eps.append(d);
              }
              return py_eps;
@@ -299,15 +304,17 @@ NB_MODULE(_tpu_raiden_host, m) {
           [](HostKVCacheManager& self, uint64_t uuid, const std::string& peer,
              const std::vector<int>& src_block_ids,
              const std::vector<int>& dst_block_ids, int layer_idx,
-             int parallelism) {
+             int parallelism, const std::string& peregrine_endpoint) {
             ThrowIfError(
-                self.PushRegisteredPlan(uuid, peer, src_block_ids,
-                                        dst_block_ids, layer_idx, parallelism),
+                self.PushRegisteredPlan(
+                    uuid, transport::PeerEndpoint(peer, peregrine_endpoint),
+                    src_block_ids, dst_block_ids, layer_idx, parallelism),
                 "KVCacheManager push_registered_plan failed");
           },
           nb::arg("uuid"), nb::arg("peer"), nb::arg("src_block_ids"),
           nb::arg("dst_block_ids"), nb::arg("layer_idx") = -1,
-          nb::arg("parallelism") = 1, nb::call_guard<nb::gil_scoped_release>())
+          nb::arg("parallelism") = 1, nb::arg("peregrine_endpoint") = "",
+          nb::call_guard<nb::gil_scoped_release>())
       .def(
           "read_block_bytes",
           [](HostKVCacheManager& self, size_t layer_idx, int block_id) {

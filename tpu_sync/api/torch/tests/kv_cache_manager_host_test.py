@@ -15,6 +15,7 @@
 """Host-only tests for the Python pool-admission surface."""
 
 import enum
+import os
 import unittest
 from unittest import mock
 
@@ -180,6 +181,92 @@ class KVCacheManagerHostTest(unittest.TestCase):
     with self.assertRaisesRegex(RuntimeError, "no active PJRT client"):
       manager.experimental_map_shared_memory(4096, 4096, page_nbytes=0)
 
+  def test_peregrine_transfer_address_reflects_peregrine_enablement(self):
+    with mock.patch.dict(os.environ, {}, clear=False):
+      os.environ.pop("TPU_RAIDEN_ENABLE_PEREGRINE", None)
+      manager_off = (
+          kv_cache_manager.KVCacheManager.create_host_only_for_testing(
+              num_layers=1,
+              num_shards=1,
+              slice_byte_size=128,
+              node_id=7,
+              local_port=0,
+              host_blocks=2,
+              parallelism=1,
+          )
+      )
+      self.assertEqual(manager_off.peregrine_transfer_address, "")
+      eps_off = manager_off.get_local_endpoints()
+      self.assertGreater(len(eps_off), 0)
+      self.assertEqual(eps_off[0]["peregrine_endpoint"], "")
+
+    with mock.patch.dict(
+        os.environ, {"TPU_RAIDEN_ENABLE_PEREGRINE": "1"}, clear=False
+    ):
+      manager_on = kv_cache_manager.KVCacheManager.create_host_only_for_testing(
+          num_layers=1,
+          num_shards=1,
+          slice_byte_size=128,
+          node_id=8,
+          local_port=0,
+          host_blocks=2,
+          parallelism=1,
+      )
+      self.assertNotEqual(manager_on.peregrine_transfer_address, "")
+      eps_on = manager_on.get_local_endpoints()
+      self.assertGreater(len(eps_on), 0)
+      self.assertEqual(
+          manager_on.peregrine_transfer_address,
+          eps_on[0]["peregrine_endpoint"],
+      )
+
+  def test_read_and_write_block_bytes_roundtrip_and_errors(self):
+    manager = kv_cache_manager.KVCacheManager.create_host_only_for_testing(
+        num_layers=1,
+        num_shards=1,
+        slice_byte_size=128,
+        node_id=7,
+        host_blocks=2,
+        parallelism=1,
+    )
+    payload_0 = b"A" * 128
+    payload_1 = b"B" * 128
+    manager.write_block_bytes(layer_idx=0, block_id=0, payload=payload_0)
+    manager.write_block_bytes(layer_idx=0, block_id=1, payload=payload_1)
+    self.assertEqual(
+        manager.read_block_bytes(layer_idx=0, block_id=0), payload_0
+    )
+    self.assertEqual(
+        manager.read_block_bytes(layer_idx=0, block_id=1), payload_1
+    )
+
+    with self.assertRaisesRegex(RuntimeError, "out of range"):
+      manager.read_block_bytes(layer_idx=1, block_id=0)
+    with self.assertRaisesRegex(RuntimeError, "out of range"):
+      manager.write_block_bytes(layer_idx=1, block_id=0, payload=payload_0)
+
+    with self.assertRaisesRegex(RuntimeError, "exceeds host buffer"):
+      manager.read_block_bytes(layer_idx=0, block_id=2)
+    with self.assertRaisesRegex(RuntimeError, "exceeds host buffer"):
+      manager.write_block_bytes(layer_idx=0, block_id=2, payload=payload_0)
+
+    no_host_manager = (
+        kv_cache_manager.KVCacheManager.create_host_only_for_testing(
+            num_layers=1,
+            num_shards=1,
+            slice_byte_size=128,
+            node_id=7,
+            host_blocks=0,
+            parallelism=1,
+        )
+    )
+    with self.assertRaisesRegex(RuntimeError, "has no host buffer"):
+      no_host_manager.read_block_bytes(layer_idx=0, block_id=0)
+    with self.assertRaisesRegex(RuntimeError, "has no host buffer"):
+      no_host_manager.write_block_bytes(
+          layer_idx=0, block_id=0, payload=payload_0
+      )
+
 
 class _FakeDetailsImpl:
 
@@ -230,9 +317,7 @@ class PollStatsWithDetailsTest(unittest.TestCase):
     manager = object.__new__(kv_cache_manager.KVCacheManager)
     manager._impl = _FakeDetailsImpl()  # pylint: disable=protected-access
 
-    self.assertEqual(
-        manager.poll_stats(), (["sent"], ["received"], ["failed"])
-    )
+    self.assertEqual(manager.poll_stats(), (["sent"], ["received"], ["failed"]))
 
   def test_failed_transfer_says_why(self):
     manager = object.__new__(kv_cache_manager.KVCacheManager)

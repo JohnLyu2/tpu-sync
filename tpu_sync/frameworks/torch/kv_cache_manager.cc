@@ -35,6 +35,7 @@
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
+#include "absl/types/span.h"
 #include "xla/pjrt/pjrt_client.h"
 #include "tpu_sync/core/buffer_utils.h"
 #include "tpu_sync/core/controller/controller_client.h"
@@ -47,6 +48,7 @@
 #include "tpu_sync/kv_cache/kv_cache_listener.h"
 #include "tpu_sync/kv_cache/kv_cache_manager_with_transfer.h"
 #include "tpu_sync/transport/block_transport.h"
+#include "tpu_sync/transport/peer_endpoint.h"
 
 namespace tpu_raiden {
 namespace torch {
@@ -62,13 +64,6 @@ std::vector<std::vector<at::Tensor>> SingleShardLayers(
     layers.push_back({kv_cache});
   }
   return layers;
-}
-
-std::string FormatAddressWithPort(absl::string_view ip, int port) {
-  if (absl::StrContains(ip, ':')) {
-    return absl::StrCat("[", ip, "]:", port);
-  }
-  return absl::StrCat(ip, ":", port);
 }
 
 }  // namespace
@@ -209,20 +204,26 @@ bool TorchKVCacheManager::is_listener_active() const {
 std::string TorchKVCacheManager::transfer_address() const {
   auto port = base_->local_port();
   if (!port.has_value()) return "";
-  return FormatAddressWithPort(base_->local_ip(), *port);
+  return transport::FormatIpPort(base_->local_ip(), *port);
+}
+
+std::string TorchKVCacheManager::peregrine_transfer_address() const {
+  const int port = base_->peregrine_local_port();
+  if (port <= 0) return "";
+  return transport::FormatIpPort(base_->local_ip(), port);
 }
 
 std::string TorchKVCacheManager::listener_address() const {
   auto port = listener_port();
   if (!port.has_value()) return "";
-  return FormatAddressWithPort(base_->local_ip(), *port);
+  return transport::FormatIpPort(base_->local_ip(), *port);
 }
 
 absl::Status TorchKVCacheManager::PushRegisteredPlan(
-    uint64_t uuid, const std::string& peer,
+    uint64_t uuid, const transport::PeerEndpoint& peer,
     const std::vector<int>& src_block_ids,
     const std::vector<int>& dst_block_ids, int layer_idx, int parallelism) {
-  if (peer.empty()) {
+  if (peer.data.empty()) {
     return absl::InvalidArgumentError("peer must not be empty");
   }
   if (src_block_ids.empty()) {
@@ -249,17 +250,17 @@ absl::StatusOr<std::string> TorchKVCacheManager::ReadBlockBytes(
     return absl::InvalidArgumentError("block_id must be non-negative");
   }
   const size_t block_bytes = this->base_->block_bytes(layer_idx);
-  const size_t host_size = base_->GetHostSize(layer_idx, shard_idx);
-  const uint8_t* base = base_->GetHostPointer(layer_idx, shard_idx);
-  if (base == nullptr) {
-    return absl::OutOfRangeError("layer or shard index out of range");
-  }
+  ABSL_ASSIGN_OR_RETURN(
+      absl::Span<const uint8_t> host_buffer,
+      std::as_const(*base_).GetHostBuffer(layer_idx, shard_idx));
+  const size_t host_size = host_buffer.size();
   const size_t block = static_cast<size_t>(block_id);
   if (block_bytes == 0 || block > host_size / block_bytes ||
-      block * block_bytes + block_bytes > host_size) {
+      host_size - block * block_bytes < block_bytes) {
     return absl::OutOfRangeError("block range exceeds host buffer");
   }
-  const char* ptr = reinterpret_cast<const char*>(base + block * block_bytes);
+  const char* ptr =
+      reinterpret_cast<const char*>(host_buffer.data() + block * block_bytes);
   return std::string(ptr, block_bytes);
 }
 
@@ -276,17 +277,16 @@ absl::Status TorchKVCacheManager::WriteBlockBytes(size_t layer_idx,
         absl::StrCat("payload size must equal block size: got ", payload.size(),
                      ", expected ", block_bytes));
   }
-  const size_t host_size = base_->GetHostSize(layer_idx, shard_idx);
-  uint8_t* base = base_->GetHostPointer(layer_idx, shard_idx);
-  if (base == nullptr) {
-    return absl::OutOfRangeError("layer or shard index out of range");
-  }
+  ABSL_ASSIGN_OR_RETURN(absl::Span<uint8_t> host_buffer,
+                        base_->GetHostBuffer(layer_idx, shard_idx));
+  const size_t host_size = host_buffer.size();
   const size_t block = static_cast<size_t>(block_id);
   if (block_bytes == 0 || block > host_size / block_bytes ||
-      block * block_bytes + block_bytes > host_size) {
+      host_size - block * block_bytes < block_bytes) {
     return absl::OutOfRangeError("block range exceeds host buffer");
   }
-  std::memcpy(base + block * block_bytes, payload.data(), block_bytes);
+  std::memcpy(host_buffer.data() + block * block_bytes, payload.data(),
+              block_bytes);
   return absl::OkStatus();
 }
 
