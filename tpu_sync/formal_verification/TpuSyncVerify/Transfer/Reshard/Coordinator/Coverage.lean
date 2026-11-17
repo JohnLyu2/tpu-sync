@@ -167,6 +167,8 @@ def tr_send_failure_2x1 : List Ev :=
 def paired : List (String × CoordState × List Ev) :=
   [("ReshardStackTest.FullPoolReshardFlowEmitsArmThenDispatch", CoordState.init [0, 1] [10] 101,
      tr_full_flow_2x1),
+   ("ReshardStackTest.RegisteredDestinationPeregrineEndpointsEmittedOnScheduleEntries",
+     CoordState.init [0, 1] [10, 11] 101, coordinatorHappyTrace),
    ("ReshardStackTest.GlobalSpaceSpansSplitAtPageBoundaries", CoordState.init [0, 1] [10] 101,
      tr_full_flow_2x1),
    ("ReshardStackTest.ClipDropsTrimsAndRebasesGlobalSpans", CoordState.init [0, 1] [10] 101,
@@ -313,7 +315,7 @@ def modelOnly : List (String × CoordState × List Ev) :=
 /-! ## Result
 
 The four searches exhaust their state spaces: **14 branches**, every leaf of
-`Leaf` reachable. The 26 tests in `paired` (30 traces) reach **all 14**: the
+`Leaf` reachable. The 27 tests in `paired` (31 traces) reach **all 14**: the
 two failure-cleanup counterexamples of `Traces.lean` are driven by
 `ReshardStackTest.TwoDestinationsOneArmRefusalAbandonsClaimAndSkipsSenders`
 (`transport_.FailFor` on the second destination's control address: `armFail`

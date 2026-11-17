@@ -689,6 +689,13 @@ def tr_host_source_push_fails_then_drains : List Ev :=
 def tr_host_source_deadline_while_pushing : List Ev :=
   tr_host_source_prefix 1 ++ [.wake true, .h2hIssue, .sendNext, .cancel, .h2hDone true]
 
+/-- Two layers, host source, under a manager: both pushes succeed and the poll
+publishes `done_sending`. -/
+def tr_host_source_two_pushes_published : List Ev :=
+  tr_host_source_prefix 2 ++
+    [.wake true, .h2hIssue, .sendNext, .wake true, .h2hIssue, .sendNext,
+     .h2hDone true, .h2hDone true, .publish]
+
 /-- Two layers, host source, under a manager: the injected `H2hWriteDirectAsync`
 failure is reported inside layer 0's pool task before its tail, so
 `SendNextLayer(1)` finds the send draining, and the poll publishes the failure. -/
@@ -709,7 +716,9 @@ send has no staging or D2H phase; the OK completion keeps the failure),
 `TransferSendSessionTest.HostSourceFinishedBeforeStartPushIssuesNothing`
 (`tr_cancel_before_start`: the host branch returns at its
 `if (draining_ || done_) return;` without calling `Finish`, and `.start` is
-refused). The producer side of the socket-level
+refused). The producer side of
+`ControlHandshakeTest.StartReadOverPeregrinePropagatesConsumerPortAndCompletesPush`
+is `tr_host_source_two_pushes_published`, of the socket-level
 `HostMemoryTransferTest.AReadNobodyPullsExpiresAwaitingThePull` is
 `tr_idle_cancel` with `await_pull` (`trace_details_unpulled_send_awaits_pull`),
 and of `HostMemoryTransferTest.AFailedPushFailsTheSendAndExpiresTheReceive`
@@ -721,6 +730,8 @@ theorem trace_host_source :
     ((sys 3).run (tr_host_source_three_pushes.take 25)).map (fun s => s.life.done) = some false ∧
     ((sys 3).run tr_host_source_three_pushes).map
       (fun s => (s.life.done, s.life.statusOk, s.h2hOk)) = some (true, true, 3) ∧
+    ((sys 2).run tr_host_source_two_pushes_published).map
+      (fun s => (s.life.done, s.life.statusOk, s.published)) = some (true, true, some true) ∧
     ((sys 2).run (tr_host_source_push_fails_then_drains.take 17)).map
       (fun s => (s.life.draining, s.life.done, s.life.statusOk)) = some (true, false, false) ∧
     ((sys 2).run tr_host_source_push_fails_then_drains).map
@@ -828,7 +839,9 @@ def paired : List (String × Send × List Ev) :=
      tr_cancel_before_start),
    ("HostMemoryTransferTest.AReadNobodyPullsExpiresAwaitingThePull", init 2, tr_idle_cancel),
    ("HostMemoryTransferTest.AFailedPushFailsTheSendAndExpiresTheReceive", init 2,
-     tr_host_source_injected_push_failure)]
+     tr_host_source_injected_push_failure),
+   ("ControlHandshakeTest.StartReadOverPeregrinePropagatesConsumerPortAndCompletesPush", init 2,
+     tr_host_source_two_pushes_published)]
 
 /-- Traces no C++ test replays: (what it shows, initial state, trace). -/
 def modelOnly : List (String × Send × List Ev) :=

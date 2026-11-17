@@ -56,7 +56,8 @@ What this module proves:
    nothing about what senders put on the wire. That each sender's fan-out
    produces exactly these plan pushes is assumed: `ReshardSendSession::StartPoolPush`
    issues one `AsyncPush` per `(pool, peer)` with that peer's deduplicated
-   pairs, `BlockTransport::AsyncPushShards` clamps each to
+   pairs (a peer there is a `transport::PeerEndpoint`, `dst_peer` with its
+   `dst_peregrine_peer`; one endpoint per `dst_peer` is `Send.lean` A1), `BlockTransport::AsyncPushShards` clamps each to
    `P = min(parallelism, num_blocks)` streams per NUMA shard group, and
    `BlockTransportServerPushSession::AccumulateLandedShards` folds the shard
    groups of one sender back into plan pushes before `CompleteIncomingPush`
@@ -89,28 +90,28 @@ What this module proves:
 <!-- source-map:begin -->
 | File | Symbol / anchor | Lines |
 |------|-----------------|-------|
-| `reshard_recv.cc` | `ReshardReceiveSession::ValidatePlan` | `:256-333` |
-| `reshard_recv.cc` | `ReshardReceiveSession::ValidateReceiverCoverage` | `:335-538` |
-| `reshard_recv.cc` | `ReshardReceiveSession::ValidateReceiverCoverage` (`const int64_t parallelism = plan.parallelism();`) | `:377` |
-| `reshard_recv.cc` | `ReshardReceiveSession::ValidateReceiverCoverage` (`for (size_t ordinal = 0; ordinal < view.extents.size(); ++ordinal)`) | `:434-447` |
-| `reshard_recv.cc` | `ReshardReceiveSession::ValidateReceiverCoverage` (`for (int64_t repeat = 0; repeat < entry.count(); ++repeat)` .. `state.pairs_by_sender[source_rank].insert`) | `:475-494` |
-| `reshard_recv.cc` | `ReshardReceiveSession::ValidateReceiverCoverage` (`int64_t calculated_pushes = 0;` .. `if (calculated_pushes != view.expected_pushes)`) | `:503-508` |
-| `reshard_recv.cc` | `ReshardReceiveSession::ValidateReceiverCoverage` (`std::sort(intervals.begin(), intervals.end());` .. `if (covered_until != view.extents[ordinal])`) | `:517-528` |
-| `planner.h` | `*` (`inline constexpr char kTransferStreamsEnvVar[]`) | `:163` |
+| `reshard_recv.cc` | `ReshardReceiveSession::ValidatePlan` | `:257-334` |
+| `reshard_recv.cc` | `ReshardReceiveSession::ValidateReceiverCoverage` | `:336-539` |
+| `reshard_recv.cc` | `ReshardReceiveSession::ValidateReceiverCoverage` (`const int64_t parallelism = plan.parallelism();`) | `:378` |
+| `reshard_recv.cc` | `ReshardReceiveSession::ValidateReceiverCoverage` (`for (size_t ordinal = 0; ordinal < view.extents.size(); ++ordinal)`) | `:435-448` |
+| `reshard_recv.cc` | `ReshardReceiveSession::ValidateReceiverCoverage` (`for (int64_t repeat = 0; repeat < entry.count(); ++repeat)` .. `state.pairs_by_sender[source_rank].insert`) | `:476-495` |
+| `reshard_recv.cc` | `ReshardReceiveSession::ValidateReceiverCoverage` (`int64_t calculated_pushes = 0;` .. `if (calculated_pushes != view.expected_pushes)`) | `:504-509` |
+| `reshard_recv.cc` | `ReshardReceiveSession::ValidateReceiverCoverage` (`std::sort(intervals.begin(), intervals.end());` .. `if (covered_until != view.extents[ordinal])`) | `:518-529` |
+| `planner.h` | `*` (`inline constexpr char kTransferStreamsEnvVar[]`) | `:164` |
 | `planner.cc` | `ValidateSpanCoverage` | `:350-487` |
-| `planner.cc` | `EmitSpanSchedule` | `:503-607` |
-| `planner.cc` | `DefaultTransferStreams` | `:611-628` |
-| `planner.cc` | `BuildPoolReshardPlan` (`int64_t requested_parallelism = 0;` .. `if (requested_parallelism > topology_parallelism)`) | `:984-994` |
-| `planner.cc` | `BuildPoolReshardPlan` (`expected_pushes_by_dst;` .. `if (expected_pushes_by_dst.at(dst_unit_id) <= 0)`) | `:1234-1246` |
-| `reshard_send.cc` | `ReshardSendSession::ExecutePushPipeline` (`for (size_t pool_idx : ordered_pools)` .. `if (pool_src_block_ids.empty())`) | `:509-521` |
-| `reshard_send.cc` | `ReshardSendSession::StartPoolPush` | `:585-688` |
+| `planner.cc` | `EmitSpanSchedule` | `:503-616` |
+| `planner.cc` | `DefaultTransferStreams` | `:620-637` |
+| `planner.cc` | `BuildPoolReshardPlan` (`int64_t requested_parallelism = 0;` .. `if (requested_parallelism > topology_parallelism)`) | `:993-1003` |
+| `planner.cc` | `BuildPoolReshardPlan` (`expected_pushes_by_dst;` .. `if (expected_pushes_by_dst.at(dst_unit_id) <= 0)`) | `:1253-1265` |
+| `reshard_send.cc` | `ReshardSendSession::ExecutePushPipeline` (`for (size_t pool_idx : ordered_pools)` .. `if (pool_src_block_ids.empty())`) | `:516-528` |
+| `reshard_send.cc` | `ReshardSendSession::StartPoolPush` | `:592-697` |
 | `slots.cc` | `CountPoolReshardSendSlots` | `:27-51` |
 | `bts.cc` | `BlockTransportServerPushSession::StartStream` (`if (expected_size > 0)`) | `:473-477` |
 | `bts.cc` | `BlockTransportServerPushSession::CompleteIncomingPush` | `:724-893` |
 | `bts.cc` | `BlockTransportServerPushSession::AccumulateLandedShards` | `:715-722` |
 | `bt.cc` | `BlockTransport::AsyncPushShards` (`size_t num_blocks = src_block_ids.size();` .. `auto requests = BuildBlockRequests(`) | `:588-618` |
-| `base.cc` | `KVCacheManagerBase::GetPoolPushProgressSpec` | `:3091-3100` |
-| `base.cc` | `KVCacheManagerBase::ExpectedPushSenders` | `:3102-3110` |
+| `base.cc` | `KVCacheManagerBase::GetPoolPushProgressSpec` | `:3101-3110` |
+| `base.cc` | `KVCacheManagerBase::ExpectedPushSenders` | `:3112-3120` |
 | `tpu_sync/kv_cache/transfer_plan.cc` | `TransferPlan::GetPoolPushProgressSpec` | `:241-271` |
 | `tpu_sync/kv_cache/transfer_plan.cc` | `TransferPlan::ExpectedPushSenders` | `:273-279` |
 | `reshard_recv_test.cc` | `ReshardReceiveSessionTest.ChecksEveryPoolSpanAndDestinationZeroCover` | `:267-292` |
@@ -122,23 +123,23 @@ What this module proves:
 | `reshard_recv_test.cc` | `ReshardReceiveSessionTest.RejectsMissingParallelism` | `:371-379` |
 | `reshard_recv_test.cc` | `ReshardReceiveSessionTest.RejectsExpectedPushMismatch` | `:381-389` |
 | `reshard_recv_test.cc` | `ReshardReceiveSessionTest.RejectsWriteBeyondDeclaredLiveTail` | `:391-426` |
-| `pool_reshard_test.cc` | `ExpectedPushSendersTest.CountsReceiverPlanSchedules` | `:281-328` |
+| `pool_reshard_test.cc` | `ExpectedPushSendersTest.CountsReceiverPlanSchedules` | `:286-333` |
 | `pool_reshard_send_slots_test.cc` | `PoolReshardSendSlots.SingleDestinationIsPoolsTimesOnePeer` | `:49-55` |
 | `pool_reshard_send_slots_test.cc` | `PoolReshardSendSlots.ReplicatedDestinationsIsPoolsTimesPeers` | `:57-65` |
 | `pool_reshard_send_slots_test.cc` | `PoolReshardSendSlots.ShardedGroupCountsOnlyItsPeers` | `:67-76` |
 | `pool_reshard_send_slots_test.cc` | `PoolReshardSendSlots.GroupWithoutEntriesContributesNoSlot` | `:78-83` |
 | `pool_reshard_send_slots_test.cc` | `PoolReshardSendSlots.EmptyScheduleHasNoSlots` | `:85-89` |
-| `reshard_service_test.cc` | `ReshardStackTest.TwoDestinationsShardedSpansRouteBytesPerReceiver` | `:2023-2088` |
-| `reshard_service_test.cc` | `ReshardStackTest.ShardedDestinationWithoutCoverageFailsClosed` | `:2209-2222` |
-| `reshard_service_test.cc` | `ReshardStackTest.ReplicatedAndRoutedSpansCombine` | `:2251-2283` |
+| `reshard_service_test.cc` | `ReshardStackTest.TwoDestinationsShardedSpansRouteBytesPerReceiver` | `:2061-2126` |
+| `reshard_service_test.cc` | `ReshardStackTest.ShardedDestinationWithoutCoverageFailsClosed` | `:2247-2260` |
+| `reshard_service_test.cc` | `ReshardStackTest.ReplicatedAndRoutedSpansCombine` | `:2289-2321` |
 | `pool_reshard_planner_streams_test.cc` | `DefaultTransferStreamsTest.UnsetEmptyOrZeroKeepsOneStreamPerSourceRank` | `:59-72` |
 | `pool_reshard_planner_streams_test.cc` | `DefaultTransferStreamsTest.PositiveValueCapsStreamsWithinAdmission` | `:74-87` |
 | `pool_reshard_planner_streams_test.cc` | `DefaultTransferStreamsTest.RejectsUnparsableValueNamingVariableAndValue` | `:89-95` |
 | `pool_reshard_planner_streams_test.cc` | `DefaultTransferStreamsTest.RejectsNegativeValueNamingVariableAndValue` | `:97-103` |
-| `reshard_service_test.cc` | `ReshardStackTest.UnsetTransferStreamsPlansOneStreamPerSourceRank` | `:2325-2345` |
-| `reshard_service_test.cc` | `ReshardStackTest.TransferStreamsEnvCapsPlanStreamsAndExpectedPushes` | `:2347-2367` |
-| `reshard_service_test.cc` | `ReshardStackTest.ExplicitPlanParallelismOverridesTransferStreamsEnv` | `:2369-2386` |
-| `reshard_service_test.cc` | `ReshardStackTest.InvalidTransferStreamsEnvFailsThePlan` | `:2388-2403` |
+| `reshard_service_test.cc` | `ReshardStackTest.UnsetTransferStreamsPlansOneStreamPerSourceRank` | `:2363-2383` |
+| `reshard_service_test.cc` | `ReshardStackTest.TransferStreamsEnvCapsPlanStreamsAndExpectedPushes` | `:2385-2405` |
+| `reshard_service_test.cc` | `ReshardStackTest.ExplicitPlanParallelismOverridesTransferStreamsEnv` | `:2407-2424` |
+| `reshard_service_test.cc` | `ReshardStackTest.InvalidTransferStreamsEnvFailsThePlan` | `:2426-2441` |
 <!-- source-map:end -->
 -/
 

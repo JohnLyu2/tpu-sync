@@ -231,8 +231,12 @@ each: it reaches **12 of the 60** one-pool branches (`landStream .kvRight`, 4
 `Send` happy-path branches, and 7 `Recv` happy-path branches) plus 2 multi-pool
 branches outside the one-pool universe (`send .pushDoneMore` and
 `recv .h2dDoneMore`), 14 along the trace in all. Adding the two `modelOnly`
-traces reaches 18 of 60 within the universe (22 in all). The **48** one-pool
-branches missed by `paired` partition as:
+traces reaches 18 of 60 within the universe (22 in all).
+`ReshardSendSessionTest.PushesOverPeregrineWithScheduleEntryEndpoint` runs one
+pool end to end over the opt-in Peregrine backend, whose order of landing and
+push completion A2 does not examine (`Pipeline.lean`); it is paired at the
+session level only (`Send/Coverage.lean`, `Receive/Coverage.lean`). The **48**
+one-pool branches missed by `paired` partition as:
 
 * **environment** (3): `reclaim`, `reseatSrcStaging`, `reseatDstStaging` — the
   engine freeing producer HBM and the arena handing a released lease to the
@@ -240,13 +244,14 @@ branches missed by `paired` partition as:
 * **coordinator** (1): `armRecv`, Phase 1 of `ReshardCoordinator::RunSubPlan`
   (`Coordinator.lean`; paired at the coordinator level in
   `Coordinator/Coverage.lean`).
-* **covered at session level** (8: 3 `Send`, 5 `Recv`): the session branch
+* **covered at session level** (10: 5 `Send`, 5 `Recv`): the session branch
   inside is reached by a session unit test (`cancel` on either side, a failed
-  `Start`, a D2H copy returning after `Finish`, a failed push lease, an unframed
-  last-pool H2D completion settling at once, a failed H2D callback, or `Recv`
-  `publish`); the pipeline adds only the memory effect, which those tests
-  cannot observe.
-* **in the session gap tables** (36: 18 `Send`, 18 `Recv`): `Send.gaps` /
+  `Start`, a synchronous peer-push failure in `StartPoolPush` and the pipeline
+  thread's subsequent `EndOp` settling the send, a D2H copy returning after
+  `Finish`, a failed push lease, an unframed last-pool H2D completion settling
+  at once, a failed H2D callback, or `Recv` `publish`); the pipeline adds only
+  the memory effect, which those tests cannot observe.
+* **in the session gap tables** (34: 16 `Send`, 18 `Recv`): `Send.gaps` /
   `Recv.gaps`, classified there (`test`, `copyError` / `heldUpload`, `window`).
 
 Nothing falls between the tables (`unaccounted = 0`, which also checks that
@@ -263,8 +268,8 @@ reaches `clobbersKv = true` in 17 steps from the same state
 /-- One search, every check: exhausted; 60 branches; 12 reached by `paired`
 within the one-pool universe (14 along the trace, 2 multi-pool), 18 with
 `modelOnly` (22 in all); every move is `kvRight`; no KV clobbered; the 48
-uncovered one-pool branches partition into 3 environment, 1 coordinator, 8
-session-covered, 36 session-gap, none unaccounted; every trace runs to
+uncovered one-pool branches partition into 3 environment, 1 coordinator, 10
+session-covered, 34 session-gap, none unaccounted; every trace runs to
 completion. -/
 def coverageChecks : Bool :=
   match allBranches with
@@ -279,7 +284,7 @@ def coverageChecks : Bool :=
     univ.all (fun b => !clobbersOf b.1) ∧
     gaps.length = 48 ∧
     count .env = 3 ∧ count .coordinator = 1 ∧
-    count .sessionCovered = 8 ∧ count .sessionGap = 36 ∧ count .unaccounted = 0 ∧
+    count .sessionCovered = 10 ∧ count .sessionGap = 34 ∧ count .unaccounted = 0 ∧
     (paired ++ modelOnly).all (fun (_, s, tr) =>
       ((⟨s, step⟩ : System Pipeline Ev).run tr).isSome)
 

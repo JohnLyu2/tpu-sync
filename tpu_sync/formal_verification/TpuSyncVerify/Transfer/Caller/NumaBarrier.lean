@@ -5,159 +5,94 @@ import TpuSyncVerify.Transfer.Caller.Traces
 # Intra-worker NUMA sub-manager barrier (`TpuSyncVerify.Transfer.Caller.NumaBarrier`)
 
 Where `MultiWorker.lean` models `KVOutputAggregator` combining completions across
-separate worker processes above `get_transfer_results()`, this module models the
-barrier *inside* a single JAX worker (`NumaAwareKVCacheManager::CompleteReadRaw`
-in `tpu_sync/frameworks/jax/kv_cache_manager.cc`), which aggregates
+worker processes above `get_transfer_results()`, this module models the barrier
+*inside* one JAX worker (`NumaAwareKVCacheManager::CompleteReadRaw` in
+`tpu_sync/frameworks/jax/kv_cache_manager.cc`), which aggregates
 `(done_sending, done_recving, failed_recving)` across `sub_managers_` before
 `TPUConnectorWorker.get_transfer_results` forwards the worker's report to vLLM,
-across arbitrarily many sequential transfers reusing the same `req_id`
-(`recycle`).
+across arbitrarily many sequential transfers reusing `req_id` (`recycle`).
 
-**How many sub-managers.** `NumaAwareKVCacheManager::InitSubManagers` (called by
-the config/endpoint `Create` factories; the sizes-only and caller-supplied
-sub-manager-list `Create` overloads do not call it) reads the environment
-variable `ENABLE_MULTI_NUMA`.
-Unset, or anything other than `1` / `true`, gives one sub-manager holding every
-shard. With it set, there is one sub-manager per NUMA node reported by
-`GetPjRtDeviceNumaNode` over the shards' devices, or, when `total_num_shards_ > 1`,
-every device reports the same node and the host has more than one data-plane NIC,
-the shards are spread round-robin over `min(num_ext_nics, total_num_shards_)`
-sub-managers. So the
-count with the variable set can be 1, 2 or more. The model takes the count as
-`numaCount twoSubs`, 1 or 2; `numaProcessSettled` is written for any `numSubs`,
-but the system, the searches and `numa_settledCounts_safe` cover exactly 1 and
-2 sub-managers, and three or more are not proved.
+## Policies (`NumaPolicy`)
 
-Two barrier policies (`NumaPolicy`) are compared over the same sub-manager,
-connector, and scheduler transitions:
-
-1. `NumaPolicy.settledCounts` — `NumaAwareKVCacheManager::CompleteReadRaw` in
-   `tpu_sync/frameworks/jax/kv_cache_manager.cc`: every sub-manager terminal
-   report increments its count map (`done_sending_counts_[req]++`,
-   `done_recving_counts_[req]++`, or `failed_recving_counts_[req]++`) and runs
-   `process_completion(req)`, which emits once
-   `s_count + r_count + f_count >= expected` (`expected` is
-   `req_expected_counts_[req]` when set by `StartRead(remote_descriptors)`,
-   else `num_subs`): `failed_recving` if `f_count > 0`, else `done_recving` at
-   `r_count >= expected`, else `done_sending` at `s_count >= expected`, else
-   `failed_recving`; and erases all four per-request map entries
-   (`done_sending_counts_`, `done_recving_counts_`, `failed_recving_counts_`,
-   `req_expected_counts_`).
-   * `numa_settledCounts_safe` proves inductively across unbounded `recycle`
-     rounds, for both `num_subs = 1` and `num_subs = 2`, both failure policies,
-     and any `Contract`-satisfying connector, that HBM is never freed while a
-     sub-manager is still unpublished (`numaEarlyFree = false`, discharging
-     `Pipeline` **A4** across NUMA sub-managers), no blocks leak on P or D
-     (`numaLeakP = false`, `numaLeakD = false`), and D never decodes unwritten KV
-     (`numaDecodesUnwritten = false`).
-   * `numa_settledCounts_maps_clean` proves all four per-request map entries are
-     erased whenever all participating sub-managers settle, so `recycle` returns
-     to the exact initial state (the `numaSearch` guards, which try every
-     event at every state, close on the cyclic state graph with `.safe`).
-   * `numaProcessSettled_expected_numSubs_eq_none` proves that pre-populating
-     `req_expected_counts_[req] = num_subs` in `StartRead(remote_descriptors)`
-     emits the identical report and post-settlement state as leaving
-     `req_expected_counts_` unset (`StartRead(remote_endpoint)`).
-   * The wrapper tests replay on `numaSys`
-     (`KVCacheManagerWrapperTest.FailureWaitsForSiblingSubManagersBeforeEmittingFailedRecving`,
-     `…FailureWhenAllSubManagersFailEmitsFailedRecvingOnce`,
-     `…RecvFirstThenFailureWaitsForSubManagersAndEmitsFailure`,
-     `…SendFailureWaitsForSiblingSubManagersBeforeEmittingFailedRecving`,
-     `…SingleSubManagerFailureEmitsImmediatelyAndCleansUp`,
-     `…VotingConsensusPromotesDoneRecvingOnlyWhenAllAgree`,
-     `…VotingConsensusPromotesDoneSendingOnlyWhenAllAgree`, none of which
-     calls `StartRead`, so they replay with `setExpected = false`; and
-     `…StartReadUnifiedMultiEndpointMultiSubManager`, the one test that calls
-     `StartRead(remote_descriptors)` before polling, with `setExpected = true`;
-     the `trace_settledCounts_*` theorems).
-
-2. `NumaPolicy.eagerFailSet` — a mutant that keeps a per-request failure set
-   instead of `failed_recving_counts_`:
+1. **`NumaPolicy.settledCounts`** (shipping `CompleteReadRaw`): each sub-manager
+   terminal report increments `done_sending_counts_[req]`,
+   `done_recving_counts_[req]`, or `failed_recving_counts_[req]` and runs
+   `process_completion(req)`. Once `s_count + r_count + f_count >= expected`
+   (`req_expected_counts_[req]` when set by `StartRead(remote_descriptors)`,
+   else `num_subs`), it emits `failed_recving` if `f_count > 0`, else
+   `done_recving` at `r_count >= expected`, else `done_sending` at
+   `s_count >= expected` (else `failed_recving`), and erases all four per-request
+   map entries.
+2. **`NumaPolicy.eagerFailSet`** (mutant): replaces `failed_recving_counts_`
+   with a per-request failure set (`NumaMgr.failedRecvingSet`):
    * `done_sending_counts_[req]` emits `done_sending` and erases its entry at
      `num_subs`;
    * `done_recving_counts_[req]` emits `done_recving` (unless `req` is in the
      failure set) and erases `done_recving_counts_[req]`,
      `req_expected_counts_[req]`, and the set entry at `expected`;
-   * the first failing sub-manager's `insert(req).second` emits
-     `failed_recving` immediately, without waiting for sibling sub-managers or
-     erasing any map entry.
-   Witnesses show both coupled failure modes, each the negation of a wrapper
-   test's expectation:
-   * under `twoSubs = true` (`num_subs = 2`), a failing sub-manager causes the
-     engine to free consumer or producer HBM while the sibling sub-manager's DMA
-     is still in flight (`trace_eagerFailSet_recv_early_free`,
-     `trace_eagerFailSet_send_early_free`);
-   * across `recycle` (`req_id` reuse, **N3**), the failure set stays
-     populated even at `twoSubs = false` (`num_subs = 1`), suppressing later
-     failure and success reports into permanent block leaks
-     (`trace_eagerFailSet_single_sub_reuse_leaks`), while at `num_subs = 2` a
-     partial failure leaves `done_recving_counts_[req] = 1` and the set entry
-     behind, suppressing the second transfer's `done_recving` and causing the
-     third transfer to emit `done_recving` after only one of two sub-managers
-     finishes (`trace_eagerFailSet_partial_fail_desync_premature_doneRecving`).
+   * the first failing sub-manager's `insert(req).second` emits `failed_recving`
+     immediately, without waiting for sibling sub-managers or erasing any entry.
+
+## Main results
+
+* **Safety (`numa_settledCounts_safe`).** Across unbounded `recycle` rounds, for
+  `num_subs ∈ {1, 2}`, both failure policies, and any `Contract`-satisfying
+  connector: HBM is never freed while a sub-manager is still unpublished
+  (`numaEarlyFree = false`, discharging `Pipeline` **A4** across sub-managers),
+  no blocks leak on P or D (`numaLeakP = false`, `numaLeakD = false`), and D
+  never decodes unwritten KV (`numaDecodesUnwritten = false`).
+* **Map cleanup & `expected` equivalence (`numa_settledCounts_maps_clean`,
+  `numaProcessSettled_expected_numSubs_eq_none`).** Every settled round erases
+  all four per-request map entries so `recycle` returns to `numaInit` (closing
+  the exhaustive `numaSearch` checks with `.safe`), and pre-setting
+  `req_expected_counts_[req] = num_subs` (`StartRead(remote_descriptors)`) is
+  equivalent to leaving it unset (`StartRead(remote_endpoint)`).
+* **Test replay & mutant counterexamples (`trace_settledCounts_*`,
+  `trace_eagerFailSet_*`).** Replays the seven `KVCacheManagerWrapperTest`
+  barrier/consensus tests (`setExpected = false`) and
+  `StartReadUnifiedMultiEndpointMultiSubManager` (`setExpected = true`) on
+  `settledCounts`, and refutes `eagerFailSet` on both coupled failure modes:
+  early HBM free while a sibling sub-manager's DMA is still in flight
+  (`trace_eagerFailSet_recv_early_free`, `trace_eagerFailSet_send_early_free`)
+  and stale map state across `req_id` reuse
+  (`trace_eagerFailSet_single_sub_reuse_leaks`,
+  `trace_eagerFailSet_partial_fail_desync_premature_doneRecving`).
 
 ## Assumptions
 
 * **N1 (one report per participating sub-manager per round).** Each of the
-  `num_subs` sub-managers publishes exactly one terminal outcome for the
-  request per transfer (`pSub` / `dSub` fire once per round). This is `Caller`
-  **B1** applied per sub-manager; the model assumes it and does not discharge
-  it. What the C++ gives, per exit of the D-side start:
-  - *`NumaAwareKVCacheManager::StartRead` returns before calling any
-    sub-manager, with no report*: empty `remote_descriptors` or
-    `remote_block_ids` (descriptors overload), or `remote_block_ids`,
-    `local_block_ids` and `local_host_block_ids` of different lengths (both
-    overloads; `KVCacheManagerWrapperTest.StartReadInputVectorValidation`).
-    The engine then never gets a publication for the request.
-  - *A sub-manager's `KVCacheManagerWithTransfer::StartRead` throws before it
-    creates a session, with no report*: the `FaultInjectThrow` hook and
-    `CheckHostBlockIds` when a `local_host_block_ids` entry is outside that
-    sub-manager's host pool (the host-destination checks only apply to callers
-    passing `destination = BlockLocation::kHost`, which
-    `NumaAwareKVCacheManager::StartRead` never does). The
-    exception leaves the wrapper's loop, so later sub-managers are not called
-    while earlier ones already hold a live session, and the descriptors
-    overload has already set `req_expected_counts_[req_id]`.
-  - *Once a sub-manager reaches its `mu_` scope it reports exactly once*: a
-    duplicate uuid held by another request or by a send, a session creation
-    failure and a registration failure each insert the `req_id` into
-    `failed_recving_`; a re-delivery of the same `req_id` adds nothing and the
-    incumbent's own report stands; a seated session (a zero-block read
-    included) is reported by the sweep when it settles.
-
-  The model assumes the start reached every sub-manager's `mu_` scope: list
-  lengths agree and every host block id is valid on every sub-manager. A
-  partial start is not modelled on either side. On P,
-  `NumaAwareKVCacheManager::NotifyForRead` registers on every sub-manager in
-  turn with the same `block_ids`; empty `block_ids` registers nothing on any
-  sub-manager, and a throw on a later sub-manager after an earlier one
-  registered is the same partial start. In both cases the barrier stays short
-  of `expected` and emits nothing for the request, and the counts already
-  recorded stay in the maps, where a later transfer reusing the `req_id`
-  would reach `expected` one report early.
-* **N2 (same `num_subs` on P and D).** `twoSubs` sets both sides; the two
-  barriers are independent, so an asymmetric deployment changes nothing in the
-  per-side argument, but it is not instantiated.
+  `num_subs` sub-managers reaches its `mu_` scope and publishes one terminal
+  outcome per transfer (`pSub` / `dSub` fire once per round; `Caller` **B1** per
+  sub-manager). Once inside `KVCacheManagerWithTransfer`'s `mu_` scope that holds
+  (duplicate UUIDs, creation/registration failures, and settled sessions each
+  report once; same-`req_id` re-delivery is a no-op). Not modelled are pre-`mu_`
+  returns with no report (`StartReadInputVectorValidation`, empty `block_ids` in
+  `NotifyForRead`) and mid-loop exceptions (`CheckHostBlockIds`,
+  `FaultInjectThrow`) that leave only a subset of sub-managers registered (and
+  `req_expected_counts_[req_id]` already set on the descriptors overload), which
+  stall the barrier short of `expected` and leave counts behind.
+* **N2 (1 or 2 sub-managers, symmetric on P and D).**
+  `NumaAwareKVCacheManager::InitSubManagers` creates one sub-manager unless
+  `ENABLE_MULTI_NUMA` is `1` or `true`, in which case it creates one per device
+  NUMA node (`GetPjRtDeviceNumaNode`), or `min(num_ext_nics, total_num_shards_)`
+  round-robin sub-managers when multiple shards share one node on a multi-NIC
+  host. `numaProcessSettled` is written for any `numSubs`, while `numaSys`,
+  `numaSearch`, and `numa_settledCounts_safe` instantiate `twoSubs ∈ {false, true}`
+  (1 or 2 sub-managers, matching on P and D; 3 or more and asymmetric counts are
+  not instantiated, though P and D barriers are independent).
 * **N3 (`req_id` reuse only after the previous transfer is released).**
-  `recycle` fires only once every participating sub-manager on both nodes has
-  settled and both schedulers have freed the blocks. Under
-  `NumaPolicy.settledCounts` the sub-manager guard is implied by
-  `pHeld = false ∧ dHeld = false` (nothing is freed before emission). Under
-  `NumaPolicy.eagerFailSet` it also excludes a reuse racing a sibling's late
-  report, so the `eagerFailSet` counterexamples are a lower bound. Reuse itself
-  needs an engine that repeats request ids: vLLM appends a random suffix to
-  every request id unless `VLLM_DISABLE_REQUEST_ID_RANDOMIZATION=1`; direct
-  `jax::KVCacheManager` callers with deterministic ids reuse them freely. With
-  unique ids the mutant's per-request entries would never be reused but never
-  erased either (unbounded map growth), which a one-request model cannot show;
-  `process_completion` erases all four entries at emission.
-* **N4 (one sub-manager report per step).** One `CompleteReadRaw()` call polls
-  every sub-manager and hands the whole batch to the connector; the model splits
-  the batch into consecutive `pSub` / `dSub` steps, each followed by the
-  connector and scheduler. This only adds interleavings, so it is sound for the
-  safety results; the `nanobind` bindings `notify_for_read`, `start_read`, and
-  `complete_read` in `tpu_sync/frameworks/jax/tpu_raiden_jax_module.cc` do not
-  release the GIL, so the unguarded maps are never touched concurrently.
+  `recycle` fires only once every sub-manager has settled and both schedulers
+  have freed the blocks (implied by `pHeld = false ∧ dHeld = false` under
+  `settledCounts`; a lower bound under `eagerFailSet`). vLLM randomizes request
+  ids unless `VLLM_DISABLE_REQUEST_ID_RANDOMIZATION=1` (turning `eagerFailSet`'s
+  uncleaned entries into unbounded map growth rather than `req_id` collision),
+  whereas direct `jax::KVCacheManager` callers may reuse deterministic ids.
+* **N4 (one sub-manager report per step, serialized by the GIL).** Splitting one
+  `CompleteReadRaw()` batch into consecutive `pSub` / `dSub` steps only adds
+  interleavings (sound for safety), and the `nanobind` bindings
+  (`notify_for_read`, `start_read`, `complete_read` in
+  `tpu_raiden_jax_module.cc`) hold the GIL so the unguarded count maps are never
+  accessed concurrently.
 -/
 
 namespace TpuSyncVerify.Transfer.Caller

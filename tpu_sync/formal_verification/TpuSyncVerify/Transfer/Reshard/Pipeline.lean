@@ -203,46 +203,46 @@ Line ranges are populated and checked by `tpu_sync/formal_verification/tools/res
 <!-- source-map:begin -->
 | File | Symbol / anchor | Lines |
 |---|---|---|
-| `base.cc` | `KVCacheManagerBase::CopyPoolBlocks` | `:2907-3048` |
-| `reshard_recv.cc` | `ReshardReceiveSession::StaticHostLayer` | `:177-185` |
-| `reshard_recv.cc` | `ReshardReceiveSession::AcquireStagingSlot` | `:670-701` |
-| `bt.cc` | `BlockTransport::AsyncPushShards` | `:570-634` |
+| `base.cc` | `KVCacheManagerBase::CopyPoolBlocks` | `:2917-3058` |
+| `reshard_recv.cc` | `ReshardReceiveSession::StaticHostLayer` | `:178-186` |
+| `reshard_recv.cc` | `ReshardReceiveSession::AcquireStagingSlot` | `:671-702` |
+| `bt.cc` | `BlockTransport::AsyncPushShards` | `:571-644` |
 | `bts.cc` | `BlockTransportServerPushSession::AccumulateLandedShards` | `:715-722` |
 | `bts.cc` | `BlockTransportServerPushSession::StartStream` | `:371-505` |
-| `reshard_send.cc` | `ReshardSendSession::Start` | `:430-467` |
-| `reshard_send.cc` | `ReshardSendSession::ExecutePushPipeline` | `:469-583` |
-| `reshard_send.cc` | `ReshardSendSession::StartPoolPush` | `:585-688` |
-| `reshard_send.cc` | `ReshardSendSession::EndOp` | `:745-773` |
-| `reshard_send.cc` | `ReshardSendSession::SettleLocked` | `:782-789` |
+| `reshard_send.cc` | `ReshardSendSession::Start` | `:437-474` |
+| `reshard_send.cc` | `ReshardSendSession::ExecutePushPipeline` | `:476-590` |
+| `reshard_send.cc` | `ReshardSendSession::StartPoolPush` | `:592-697` |
+| `reshard_send.cc` | `ReshardSendSession::EndOp` | `:754-782` |
+| `reshard_send.cc` | `ReshardSendSession::SettleLocked` | `:791-798` |
 | `slots.cc` | `CountPoolReshardSendSlots` | `:27-51` |
-| `reshard_recv.cc` | `ReshardReceiveSession` (`absl::flat_hash_map<size_t, int> pool_order_ranks_`) | `:234` |
-| `reshard_recv.cc` | `ReshardReceiveSession::OnDataReceived` | `:127-134` |
-| `reshard_recv.cc` | `CreateReshardReceiveSession` | `:540-574` |
-| `reshard_recv.cc` | `ReshardReceiveSession::AcquireStagingLeases` | `:603-642` |
-| `reshard_recv.cc` | `ReshardReceiveSession::ReleaseStagingLocked` | `:644-649` |
-| `reshard_recv.cc` | `ReshardReceiveSession::RecordPoolReceivedLocked` | `:751-762` |
-| `reshard_recv.cc` | `ReshardReceiveSession::CollectEligiblePoolH2dsLocked` | `:764-793` |
-| `reshard_recv.cc` | `ReshardReceiveSession::OnPoolReceived` | `:810-821` |
-| `reshard_recv.cc` | `ReshardReceiveSession::ExecuteEligiblePoolH2ds` | `:823-887` |
-| `reshard_recv.cc` | `ReshardReceiveSession::FinishPoolH2d` | `:889-925` |
-| `bt.cc` | `BlockTransport::HandleIncomingPush` | `:459-468` |
+| `reshard_recv.cc` | `ReshardReceiveSession` (`absl::flat_hash_map<size_t, int> pool_order_ranks_`) | `:235` |
+| `reshard_recv.cc` | `ReshardReceiveSession::OnDataReceived` | `:128-135` |
+| `reshard_recv.cc` | `CreateReshardReceiveSession` | `:541-575` |
+| `reshard_recv.cc` | `ReshardReceiveSession::AcquireStagingLeases` | `:604-643` |
+| `reshard_recv.cc` | `ReshardReceiveSession::ReleaseStagingLocked` | `:645-650` |
+| `reshard_recv.cc` | `ReshardReceiveSession::RecordPoolReceivedLocked` | `:752-763` |
+| `reshard_recv.cc` | `ReshardReceiveSession::CollectEligiblePoolH2dsLocked` | `:765-794` |
+| `reshard_recv.cc` | `ReshardReceiveSession::OnPoolReceived` | `:811-822` |
+| `reshard_recv.cc` | `ReshardReceiveSession::ExecuteEligiblePoolH2ds` | `:824-888` |
+| `reshard_recv.cc` | `ReshardReceiveSession::FinishPoolH2d` | `:890-926` |
+| `bt.cc` | `BlockTransport::HandleIncomingPush` | `:460-469` |
 | `bts.cc` | `BlockTransportServerPushSession::StartStream` (`if (expected_size > 0)`) | `:473-477` |
 | `bts.cc` | `BlockTransportServerPushSession::CompleteIncomingPush` | `:724-893` |
 | `bts.cc` | `BlockTransportServerPushSession::CompleteIncomingPush` (`progress.completed_chunks++;` .. `if (trigger_completion)`) | `:772-882` |
 | `tpu_sync/transport/lib/adapter/socket_transport_adapter.cc` | `SocketTransportAdapter::PostSocketPush` (`if (remaining_workers->fetch_sub(1) == 1) {`) | `:474-495` |
 | `tpu_sync/transport/lib/adapter/socket_transport_adapter.cc` | `SocketTransportAdapter::PostSocketPushInternal` (`ReadExact(fd, &ack, 1, config_.final_ack_read_timeout_ms);`) | `:706` |
-| `tpu_sync/kv_cache/transfer_session.h` | `StagingLayerManager` | `:40-75` |
+| `tpu_sync/kv_cache/staging_manager.h` | `StagingLayerManager` | `:39-74` |
 | `bts.cc` | `BeginIncomingPush` | `:242-256` |
 | `bts.cc` | `EndIncomingPush` | `:258-271` |
-| `mgr.cc` | `KVCacheManagerWithTransfer::GetSession` | `:310-317` |
-| `mgr.cc` | `KVCacheManagerWithTransfer::RetireSettledSessionLocked` | `:470-529` |
-| `mgr.cc` | `KVCacheManagerWithTransfer::PoolReshardPush` | `:732-774` |
-| `mgr.cc` | `KVCacheManagerWithTransfer::PoolReshardRegisterRecv` | `:776-825` |
-| `mgr.cc` | `KVCacheManagerWithTransfer::CompleteReadWithDetails` (`for (auto it = sessions_.begin(); it != sessions_.end();)` .. `SweepSubPlanChainsLocked(now);`) | `:1079-1105` |
-| `base.h` | `KVCacheManagerBase` (`absl::StatusOr<raiden::PjRtCopyFuture> D2hPoolBlocks` .. `absl::StatusOr<raiden::PjRtCopyFuture> H2dPoolBlocks`) | `:638-647` |
-| `coord.cc` | `ReshardCoordinator::RunSubPlan` (`const int64_t receiver_arm_start_ns = MonotonicNs();` .. `if (!status.ok()) return status;`) | `:741-877` |
+| `mgr.cc` | `KVCacheManagerWithTransfer::GetSession` | `:311-318` |
+| `mgr.cc` | `KVCacheManagerWithTransfer::RetireSettledSessionLocked` | `:471-530` |
+| `mgr.cc` | `KVCacheManagerWithTransfer::PoolReshardPush` | `:733-775` |
+| `mgr.cc` | `KVCacheManagerWithTransfer::PoolReshardRegisterRecv` | `:777-826` |
+| `mgr.cc` | `KVCacheManagerWithTransfer::CompleteReadWithDetails` (`for (auto it = sessions_.begin(); it != sessions_.end();)` .. `SweepSubPlanChainsLocked(now);`) | `:1084-1110` |
+| `base.h` | `KVCacheManagerBase` (`absl::StatusOr<raiden::PjRtCopyFuture> D2hPoolBlocks` .. `absl::StatusOr<raiden::PjRtCopyFuture> H2dPoolBlocks`) | `:643-652` |
+| `coord.cc` | `ReshardCoordinator::RunSubPlan` (`const int64_t receiver_arm_start_ns = MonotonicNs();` .. `if (!status.ok()) return status;`) | `:744-880` |
 | `utils.h` | `ValidateCommonPoolReshardPlan` (`if (plan.transfer_pool_indices().empty())` .. `if (group.expected_pushes() <= 0)`) | `:367-377` |
-| `reshard_send_test.cc` | `RecordingH2dReceiverBase` | `:845-902` |
-| `reshard_send_test.cc` | `ReshardSendSessionTest.PoolOrderInvertedFromStorageOrderPassesTransportValidateChunks` | `:904-964` |
+| `reshard_send_test.cc` | `RecordingH2dReceiverBase` | `:846-904` |
+| `reshard_send_test.cc` | `ReshardSendSessionTest.PoolOrderInvertedFromStorageOrderPassesTransportValidateChunks` | `:906-966` |
 <!-- source-map:end -->
 -/

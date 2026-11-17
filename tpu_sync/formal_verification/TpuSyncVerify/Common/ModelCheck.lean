@@ -9,13 +9,9 @@ scenario we expect to be bad actually show up? does an alternative remove it?)
 before investing in an inductive proof, and as an exhaustive check for models
 whose state space is small enough to exhaust.
 
-A search explores only the events in the `events` list it is given, to a depth
-of `fuel` events. `safe` means the search closed within that depth: every state
-reachable from `init` by events of that list was visited and none is bad. It is
-relative to the list — an event left out is not explored — so it speaks for
-the whole system only when `events` enumerates every event instance that can
-be enabled. `outOfFuel` means no bad state within `fuel` events and says
-nothing beyond that depth.
+Closure (`safe`) is relative to the supplied `events` list, so it speaks for
+the whole system only when `events` lists every enabled event instance;
+`outOfFuel` checks only up to depth `fuel`.
 
 Results are evaluated (`#guard`, `#eval`), not proved: no theorem here relates
 `check` to `System.Reachable`. Where a property is also proved by induction

@@ -369,7 +369,11 @@ contract (`BlockTransportTest.PushSplitBySourceNumaCompletesPlanDeclaredPool`,
 `OnPeregrinePostComplete` and the `is_peregrine = true` shard-bitmask branch of
 `CompleteIncomingPush` (`PeregrineRecvCompleteTest.RejectsSenderSession` the
 `TryBeginOp` refusal of a send session in `BeginIncomingPush`), neither a
-contract of this model; `PeregrineResolveRecvBufferTest` and
+contract of this model;
+`TransportBackendTest.PeregrinePeerWithEmptyPeregrineEndpointFailsClosedWithFailedPrecondition`
+is the sender-side `BlockTransport::SelectAdapterPeers` refusal of a peer with
+no Peregrine endpoint, before anything is posted;
+`PeregrineResolveRecvBufferTest` and
 `PeregrineResolveRecvBufferLeaseTest` drive the Peregrine receive-buffer
 resolution and its op lease (`ResolveRecvBuffer`), and `ValidateChunksTest`
 the 16-bit chunk-count cap and payload bounds check (`ValidateChunks` against
@@ -389,6 +393,8 @@ def notReplayable : List (String × String) :=
      "OnPeregrinePostComplete and is_peregrine = true branch"),
    ("TransportBackendTest.ExplicitPushOverPeregrineIsReceiverResolved / AllLayerPushOverPeregrineWithUuidZero (2 tests)",
      "end-to-end opt-in Peregrine kBlockPushExplicit pushes (is_peregrine = true)"),
+   ("TransportBackendTest.PeregrinePeerWithEmptyPeregrineEndpointFailsClosedWithFailedPrecondition",
+     "sender-side SelectAdapterPeers refusal before any post"),
    ("PeregrineRecvCompleteTest.* (10 tests)",
      "OnPeregrinePostComplete and is_peregrine = true shard-bitmask branch"),
    ("PeregrineResolveRecvBufferTest.* / PeregrineResolveRecvBufferLeaseTest.* (10 tests)",

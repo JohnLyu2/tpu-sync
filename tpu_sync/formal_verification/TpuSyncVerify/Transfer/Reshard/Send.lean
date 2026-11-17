@@ -18,8 +18,8 @@ In the source-map table below, `reshard_send.cc` is
 `tpu_sync/kv_cache/reshard_send_session.cc` (which holds the class
 `ReshardSendSession` behind the factory `CreateReshardSendSession` declared in
 `tpu_sync/kv_cache/reshard_send_session.h`); `reshard_recv.cc` is
-`tpu_sync/kv_cache/reshard_receive_session.cc`; `session.h` is
-`tpu_sync/kv_cache/transfer_session.h` (`StagingLayerManager`) and
+`tpu_sync/kv_cache/reshard_receive_session.cc`; `staging.h` is
+`tpu_sync/kv_cache/staging_manager.h` (`StagingLayerManager`) and
 `tpu_sync/transport/transfer_session.h` is the `TransferSession` interface;
 `slots.cc` is `tpu_sync/core/pool_reshard_send_slots.cc`; `mgr.cc` is
 `tpu_sync/kv_cache/kv_cache_manager_with_transfer.cc`; `base.h` and `base.cc`
@@ -193,7 +193,7 @@ and an interleaved `Finish(error)` is the identity (`cancel` after `EndOp()`).
 active pool's D2H and pushes proceed without slot contention. On a full host
 mirror (`!HostLayersBounded()`, i.e. `num_host_layers() == num_layers()`, the
 default when `num_staging_layers` is unset), `ReshardSendSession` constructs
-its `StagingLayerManager` (`session.h`) with `0` slots and both
+its `StagingLayerManager` (`staging.h`) with `0` slots and both
 `AcquireStagingSlot` and `LookupStagingSlot` return `StaticHostLayer(pool_idx)`
 (`base_->pool(pool_idx)->storage_index`, for explicit and implicit pools alike
 since `KVCacheManagerBase::pool` materializes the implicit table; `NotFound`
@@ -240,7 +240,21 @@ admits.
   sender (`if (pool_src_block_ids.empty())`), matching
   `CountPoolReshardSendSlots` (`if (it == peers_by_group.end()) continue;`).
   Modeled by `validPools (init peerCounts).pools = true` (`peerCounts ≠ []` and
-  `∀ n ∈ peerCounts, 0 < n`).
+  `∀ n ∈ peerCounts, 0 < n`). A pool's one `peers` count stands for two C++
+  quantities: the slots `CountPoolReshardSendSlots` counts for it (distinct
+  `dst_peer`s among its group's entries) and the pushes `StartPoolPush` issues
+  for it (one `AsyncPush` per distinct `transport::PeerEndpoint`, which
+  `EntryPeer` builds from an entry's `dst_peer` and `dst_peregrine_peer`). They
+  are equal when entries of one group with the same `dst_peer` carry the same
+  `dst_peregrine_peer`, which is assumed: `BuildPoolReshardPlan` gives every
+  destination unit one Peregrine endpoint (`EmitSpanSchedule`,
+  `dst_peregrine_endpoints.at(dst_unit_id)`) and rejects two units with one
+  peer (`if (unique_peers.size() != request.dst_units.size())`), but
+  `ReshardSendSession::ValidatePlan` does not check a plan it is handed. With
+  more endpoints than slots, `remaining_pool_peer_pushes_` reaches `0` while a
+  push is still in flight and `RecordPushCompletion` returns at
+  `if (done_ || finalizing_)` on that push's completion, so its status is not
+  recorded; `Publication` says nothing about such a plan.
 * **A2 (`Start` runs before external `Finish`).** `PoolReshardPush` inserts the
   session into `sessions_` and immediately invokes `Start`, which increments
   `++in_flight_`. `init` starts at the end of that opening lock with
@@ -308,89 +322,92 @@ Line ranges are populated and checked by `tpu_sync/formal_verification/tools/res
 | File | Symbol / anchor | Lines |
 |---|---|---|
 | `tpu_sync/transport/transfer_session.h` | `TransferSession` | `:36-115` |
-| `session.h` | `StagingLayerManager` | `:40-75` |
-| `reshard_send.cc` | `ReshardSendSession::Done` | `:94-97` |
-| `reshard_send.cc` | `ReshardSendSession::TryBeginOp` | `:101` |
-| `reshard_send.cc` | `ReshardSendSession::GetStatus` | `:108-111` |
-| `reshard_send.cc` | `ReshardSendSession::IsDraining` | `:115-118` |
-| `reshard_send.cc` | `ReshardSendSession::deadline` | `:120-122` |
-| `reshard_send.cc` | `ReshardSendSession::ResolveStagingSlot` | `:133-135` |
-| `reshard_send.cc` | `ReshardSendSession::StaticHostLayer` | `:169-177` |
-| `reshard_send.cc` | `ReshardSendSession::HostLayersBounded` | `:181-183` |
-| `reshard_send.cc` | `ReshardSendSession::plan` | `:148-153` |
-| `reshard_send.cc` | `ReshardSendSession` (`int remaining_pool_peer_pushes_` .. `std::atomic<bool> cancelled_`) | `:217-227` |
-| `reshard_send.cc` | `ReshardSendSession::ValidatePlan` | `:232-270` |
-| `reshard_send.cc` | `CreateReshardSendSession` | `:272-334` |
-| `reshard_send.cc` | `ReshardSendSession::AcquireStagingSlot` | `:359-387` |
-| `reshard_send.cc` | `ReshardSendSession::LookupStagingSlot` | `:389-410` |
-| `reshard_send.cc` | `ReshardSendSession::ValidatePushPreconditions` | `:412-428` |
-| `reshard_send.cc` | `ReshardSendSession::Start` | `:430-467` |
-| `reshard_send.cc` | `ReshardSendSession::Start` (`++in_flight_;`) | `:437` |
-| `reshard_send.cc` | `ReshardSendSession::Start` (`absl::Cleanup end_op = [this]() { EndOp(); };`) | `:439` |
-| `reshard_send.cc` | `ReshardSendSession::Start` (`} catch (const std::system_error& e) {`) | `:456-464` |
-| `reshard_send.cc` | `ReshardSendSession::ExecutePushPipeline` | `:469-583` |
-| `reshard_send.cc` | `ReshardSendSession::ExecutePushPipeline` (`for (size_t pool_idx : ordered_pools)`) | `:509-582` |
-| `reshard_send.cc` | `ReshardSendSession::ExecutePushPipeline` (`absl::StatusOr<size_t> host_slot = AcquireStagingSlot(pool_idx);`) | `:531` |
-| `reshard_send.cc` | `ReshardSendSession::ExecutePushPipeline` (`d2h_futures_.push_back(pool_future);` .. `++in_flight_;`) | `:569-570` |
-| `reshard_send.cc` | `ReshardSendSession::ExecutePushPipeline` (`pool_future.OnReady`) | `:572-581` |
-| `reshard_send.cc` | `ReshardSendSession::StartPoolPush` | `:585-688` |
-| `reshard_send.cc` | `ReshardSendSession::StartPoolPush` (`in_flight_ += static_cast<int>(transfers_by_peer.size());`) | `:646` |
-| `reshard_send.cc` | `ReshardSendSession::StartPoolPush` (`for (const auto& [peer, transfers] : transfers_by_peer)`) | `:658-687` |
-| `reshard_send.cc` | `ReshardSendSession::RecordPushCompletion` | `:690-709` |
-| `reshard_send.cc` | `ReshardSendSession::Finish` | `:711-729` |
-| `reshard_send.cc` | `ReshardSendSession::OnDataReceived` | `:737-743` |
-| `reshard_send.cc` | `ReshardSendSession::EndOp` | `:745-773` |
-| `reshard_send.cc` | `ReshardSendSession::EndOp` (`while (true)`) | `:755-772` |
-| `reshard_send.cc` | `ReshardSendSession::ReleaseLeasesLocked` | `:775-780` |
-| `reshard_send.cc` | `ReshardSendSession::SettleLocked` | `:782-789` |
-| `reshard_recv.cc` | `ReshardReceiveSession::FinishPoolH2d` | `:889-925` |
+| `staging.h` | `StagingLayerManager` | `:39-74` |
+| `reshard_send.cc` | `ReshardSendSession::Done` | `:96-99` |
+| `reshard_send.cc` | `ReshardSendSession::TryBeginOp` | `:103` |
+| `reshard_send.cc` | `ReshardSendSession::GetStatus` | `:110-113` |
+| `reshard_send.cc` | `ReshardSendSession::IsDraining` | `:117-120` |
+| `reshard_send.cc` | `ReshardSendSession::deadline` | `:122-124` |
+| `reshard_send.cc` | `ReshardSendSession::ResolveStagingSlot` | `:135-137` |
+| `reshard_send.cc` | `ReshardSendSession::StaticHostLayer` | `:171-179` |
+| `reshard_send.cc` | `ReshardSendSession::HostLayersBounded` | `:183-185` |
+| `reshard_send.cc` | `ReshardSendSession::plan` | `:150-155` |
+| `reshard_send.cc` | `ReshardSendSession` (`int remaining_pool_peer_pushes_` .. `std::atomic<bool> cancelled_`) | `:219-229` |
+| `reshard_send.cc` | `EntryPeer` | `:232-235` |
+| `reshard_send.cc` | `ReshardSendSession::ValidatePlan` | `:239-277` |
+| `reshard_send.cc` | `CreateReshardSendSession` | `:279-341` |
+| `reshard_send.cc` | `ReshardSendSession::AcquireStagingSlot` | `:366-394` |
+| `reshard_send.cc` | `ReshardSendSession::LookupStagingSlot` | `:396-417` |
+| `reshard_send.cc` | `ReshardSendSession::ValidatePushPreconditions` | `:419-435` |
+| `reshard_send.cc` | `ReshardSendSession::Start` | `:437-474` |
+| `reshard_send.cc` | `ReshardSendSession::Start` (`++in_flight_;`) | `:444` |
+| `reshard_send.cc` | `ReshardSendSession::Start` (`absl::Cleanup end_op = [this]() { EndOp(); };`) | `:446` |
+| `reshard_send.cc` | `ReshardSendSession::Start` (`} catch (const std::system_error& e) {`) | `:463-471` |
+| `reshard_send.cc` | `ReshardSendSession::ExecutePushPipeline` | `:476-590` |
+| `reshard_send.cc` | `ReshardSendSession::ExecutePushPipeline` (`for (size_t pool_idx : ordered_pools)`) | `:516-589` |
+| `reshard_send.cc` | `ReshardSendSession::ExecutePushPipeline` (`absl::StatusOr<size_t> host_slot = AcquireStagingSlot(pool_idx);`) | `:538` |
+| `reshard_send.cc` | `ReshardSendSession::ExecutePushPipeline` (`d2h_futures_.push_back(pool_future);` .. `++in_flight_;`) | `:576-577` |
+| `reshard_send.cc` | `ReshardSendSession::ExecutePushPipeline` (`pool_future.OnReady`) | `:579-588` |
+| `reshard_send.cc` | `ReshardSendSession::StartPoolPush` | `:592-697` |
+| `reshard_send.cc` | `ReshardSendSession::StartPoolPush` (`in_flight_ += static_cast<int>(transfers_by_peer.size());`) | `:655` |
+| `reshard_send.cc` | `ReshardSendSession::StartPoolPush` (`for (const auto& [peer, transfers] : transfers_by_peer)`) | `:667-696` |
+| `reshard_send.cc` | `ReshardSendSession::RecordPushCompletion` | `:699-718` |
+| `reshard_send.cc` | `ReshardSendSession::Finish` | `:720-738` |
+| `reshard_send.cc` | `ReshardSendSession::OnDataReceived` | `:746-752` |
+| `reshard_send.cc` | `ReshardSendSession::EndOp` | `:754-782` |
+| `reshard_send.cc` | `ReshardSendSession::EndOp` (`while (true)`) | `:764-781` |
+| `reshard_send.cc` | `ReshardSendSession::ReleaseLeasesLocked` | `:784-789` |
+| `reshard_send.cc` | `ReshardSendSession::SettleLocked` | `:791-798` |
+| `reshard_recv.cc` | `ReshardReceiveSession::FinishPoolH2d` | `:890-926` |
 | `slots.cc` | `CountPoolReshardSendSlots` | `:27-51` |
-| `mgr.cc` | `KVCacheManagerWithTransfer::~KVCacheManagerWithTransfer` (`for (const auto& [uuid, entry] : sessions_)`) | `:398-402` |
-| `mgr.cc` | `KVCacheManagerWithTransfer::RetireSettledSessionLocked` | `:470-529` |
-| `mgr.cc` | `KVCacheManagerWithTransfer::PoolReshardPush` | `:732-774` |
-| `mgr.cc` | `KVCacheManagerWithTransfer::UnregisterActivePlan` | `:827-873` |
-| `mgr.cc` | `KVCacheManagerWithTransfer::CompleteReadWithDetails` (`} else if (session->deadline() <= now) {` .. `absl::DeadlineExceededError("Transfer session timed out"));`) | `:1089-1095` |
-| `base.h` | `KVCacheManagerBase::AttachPlaceholderDeviceHoldForTest` | `:762` |
-| `base.cc` | `KVCacheManagerBase::GetTransferPlan` | `:3079-3089` |
-| `base.cc` | `KVCacheManagerBase::CopyPoolBlocks` | `:2907-3048` |
-| `base.cc` | `KVCacheManagerBase::D2hPoolBlocks` | `:3050-3056` |
-| `base.cc` | `KVCacheManagerBase::GetBlockChunks` | `:3389-3561` |
-| `base.cc` | `KVCacheManagerBase::GetBlockChunks` (`return plan->ResolvePlanBlockChunks(`) | `:3558-3560` |
+| `mgr.cc` | `KVCacheManagerWithTransfer::~KVCacheManagerWithTransfer` (`for (const auto& [uuid, entry] : sessions_)`) | `:399-403` |
+| `mgr.cc` | `KVCacheManagerWithTransfer::RetireSettledSessionLocked` | `:471-530` |
+| `mgr.cc` | `KVCacheManagerWithTransfer::PoolReshardPush` | `:733-775` |
+| `mgr.cc` | `KVCacheManagerWithTransfer::UnregisterActivePlan` | `:828-874` |
+| `mgr.cc` | `KVCacheManagerWithTransfer::CompleteReadWithDetails` (`} else if (session->deadline() <= now) {` .. `absl::DeadlineExceededError("Transfer session timed out"));`) | `:1094-1100` |
+| `base.h` | `KVCacheManagerBase::AttachPlaceholderDeviceHoldForTest` | `:767` |
+| `base.cc` | `KVCacheManagerBase::GetTransferPlan` | `:3089-3099` |
+| `base.cc` | `KVCacheManagerBase::CopyPoolBlocks` | `:2917-3058` |
+| `base.cc` | `KVCacheManagerBase::D2hPoolBlocks` | `:3060-3066` |
+| `base.cc` | `KVCacheManagerBase::GetBlockChunks` | `:3399-3590` |
+| `base.cc` | `KVCacheManagerBase::GetBlockChunks` (`return plan->ResolvePlanBlockChunks(`) | `:3587-3589` |
 | `raw_core.h` | `PjRtCopyFuture::OnReady` | `:514-568` |
 | `raw_core.h` | `IssueD2hShard` | `:657-685` |
-| `bt.cc` | `BlockTransport::AsyncPush` | `:519-568` |
+| `bt.cc` | `BlockTransport::AsyncPush` | `:520-569` |
 | `utils.h` | `StridedSpanFitsBlock` | `:322-333` |
 | `utils.h` | `StridedSpanFitsRegions` | `:335-349` |
 | `pool_layout.cc` | `RegionCoversOffset` | `:66-87` |
 | `pool_layout.cc` | `RegionsCoverRange` | `:257-274` |
-| `reshard_send_test.cc` | `StubRecvSession` | `:66-93` |
-| `reshard_send_test.cc` | `MakeTestBase` | `:95-101` |
-| `reshard_send_test.cc` | `CreateStatus` | `:169-179` |
-| `reshard_send_test.cc` | `ReshardSendSessionTest.AcceptsCanonicalPlanOnExplicitPools` | `:181-187` |
-| `reshard_send_test.cc` | `ReshardSendSessionTest.AcceptsImplicitPools` | `:189-194` |
-| `reshard_send_test.cc` | `ReshardSendSessionTest.RejectsMissingIdentityAndPoolFields` | `:196-222` |
-| `reshard_send_test.cc` | `ReshardSendSessionTest.RejectsOverflowingSenderSpan` | `:224-237` |
-| `reshard_send_test.cc` | `ReshardSendSessionTest.RejectsSenderSpanBetweenPackedTokenRegionsInAliasedStorage` | `:239-270` |
-| `reshard_send_test.cc` | `ReshardSendSessionTest.IgnoresReceiverCoverageGap` | `:272-291` |
-| `reshard_send_test.cc` | `FakeD2hBase` | `:339-426` |
-| `reshard_send_test.cc` | `RouteSessionLookups` | `:430-440` |
-| `reshard_send_test.cc` | `AcceptPushes` | `:443-452` |
-| `reshard_send_test.cc` | `ReshardSendSessionTest.PerTransferPolicyClosesIdlePeerConnectionsBeforeSettling` | `:474-513` |
-| `reshard_send_test.cc` | `ReshardSendSessionTest.PerTransferPolicyClosesIdlePeerConnectionsWhenCancelledMidCopy` | `:515-559` |
-| `reshard_send_test.cc` | `ReshardSendSessionTest.PooledPolicyKeepsIdlePeerConnections` | `:561-592` |
-| `reshard_send_test.cc` | `ReshardSendSessionTest.CreateRejectsUnknownDataConnReuseValue` | `:594-611` |
-| `reshard_send_test.cc` | `ReshardSendSessionTest.BoundedStagingSlotAcquisitionAndRelease` | `:613-707` |
-| `reshard_send_test.cc` | `ReshardSendSessionTest.StartFailsFastWithoutTransportServer` | `:712-737` |
-| `reshard_send_test.cc` | `ReshardSendSessionTest.PipelineSlotWaitTimeoutSettlesSendOutOfBand` | `:743-792` |
-| `reshard_send_test.cc` | `ReshardSendSessionTest.StagingSlotReleasedAfterLastPeerPush` | `:797-843` |
-| `reshard_send_test.cc` | `RecordingH2dReceiverBase` | `:845-902` |
-| `reshard_send_test.cc` | `ReshardSendSessionTest.PoolOrderInvertedFromStorageOrderPassesTransportValidateChunks` | `:904-964` |
-| `reshard_send_test.cc` | `ReshardSendSessionTest.FullHostMirrorStagesPoolsInPlace` | `:971-1017` |
-| `pool_reshard_test.cc` | `PoolReshardValidationTest.DeviceOnlyRejectionAtPublicEntryPoints` | `:361-377` |
-| `pool_reshard_test.cc` | `PoolReshardSendTest.SenderWithNoBytesForAnyTransferredPoolRefusedUpFront` | `:392-415` |
-| `pool_reshard_test.cc` | `TestManager::AddPoolReshardSend` | `:133-149` |
-| `pool_reshard_test.cc` | `SubPlanChainTest.SendTerminalWaitsForTheLastSubPlan` | `:1062-1090` |
-| `pool_reshard_test.cc` | `PoolReshardSessionLookupTest.GetSessionResolvesActiveReshardSendUntilRetired` | `:1126-1157` |
-| `pool_reshard_test.cc` | `DeviceBackedTestBase` | `:687-700` |
+| `reshard_send_test.cc` | `StubRecvSession` | `:68-95` |
+| `reshard_send_test.cc` | `MakeTestBase` | `:97-103` |
+| `reshard_send_test.cc` | `CreateStatus` | `:171-181` |
+| `reshard_send_test.cc` | `ReshardSendSessionTest.AcceptsCanonicalPlanOnExplicitPools` | `:183-189` |
+| `reshard_send_test.cc` | `ReshardSendSessionTest.AcceptsImplicitPools` | `:191-196` |
+| `reshard_send_test.cc` | `ReshardSendSessionTest.RejectsMissingIdentityAndPoolFields` | `:198-224` |
+| `reshard_send_test.cc` | `ReshardSendSessionTest.RejectsOverflowingSenderSpan` | `:226-239` |
+| `reshard_send_test.cc` | `ReshardSendSessionTest.RejectsSenderSpanBetweenPackedTokenRegionsInAliasedStorage` | `:241-272` |
+| `reshard_send_test.cc` | `ReshardSendSessionTest.IgnoresReceiverCoverageGap` | `:274-293` |
+| `reshard_send_test.cc` | `FakeD2hBase` | `:341-427` |
+| `reshard_send_test.cc` | `RouteSessionLookups` | `:431-441` |
+| `reshard_send_test.cc` | `AcceptPushes` | `:444-453` |
+| `reshard_send_test.cc` | `ReshardSendSessionTest.PerTransferPolicyClosesIdlePeerConnectionsBeforeSettling` | `:475-514` |
+| `reshard_send_test.cc` | `ReshardSendSessionTest.PerTransferPolicyClosesIdlePeerConnectionsWhenCancelledMidCopy` | `:516-560` |
+| `reshard_send_test.cc` | `ReshardSendSessionTest.PooledPolicyKeepsIdlePeerConnections` | `:562-593` |
+| `reshard_send_test.cc` | `ReshardSendSessionTest.CreateRejectsUnknownDataConnReuseValue` | `:595-612` |
+| `reshard_send_test.cc` | `ReshardSendSessionTest.BoundedStagingSlotAcquisitionAndRelease` | `:614-708` |
+| `reshard_send_test.cc` | `ReshardSendSessionTest.StartFailsFastWithoutTransportServer` | `:713-738` |
+| `reshard_send_test.cc` | `ReshardSendSessionTest.PipelineSlotWaitTimeoutSettlesSendOutOfBand` | `:744-793` |
+| `reshard_send_test.cc` | `ReshardSendSessionTest.StagingSlotReleasedAfterLastPeerPush` | `:798-844` |
+| `reshard_send_test.cc` | `RecordingH2dReceiverBase` | `:846-904` |
+| `reshard_send_test.cc` | `ReshardSendSessionTest.PoolOrderInvertedFromStorageOrderPassesTransportValidateChunks` | `:906-966` |
+| `reshard_send_test.cc` | `ReshardSendSessionTest.PushesOverPeregrineWithScheduleEntryEndpoint` | `:971-1029` |
+| `reshard_send_test.cc` | `ReshardSendSessionTest.PushOverPeregrineWithoutScheduleEntryEndpointFailsClosed` | `:1034-1067` |
+| `reshard_send_test.cc` | `ReshardSendSessionTest.FullHostMirrorStagesPoolsInPlace` | `:1074-1120` |
+| `pool_reshard_test.cc` | `PoolReshardValidationTest.DeviceOnlyRejectionAtPublicEntryPoints` | `:366-382` |
+| `pool_reshard_test.cc` | `PoolReshardSendTest.SenderWithNoBytesForAnyTransferredPoolRefusedUpFront` | `:397-420` |
+| `pool_reshard_test.cc` | `TestManager::AddPoolReshardSend` | `:138-154` |
+| `pool_reshard_test.cc` | `SubPlanChainTest.SendTerminalWaitsForTheLastSubPlan` | `:1067-1095` |
+| `pool_reshard_test.cc` | `PoolReshardSessionLookupTest.GetSessionResolvesActiveReshardSendUntilRetired` | `:1131-1162` |
+| `pool_reshard_test.cc` | `DeviceBackedTestBase` | `:692-705` |
 <!-- source-map:end -->
 -/

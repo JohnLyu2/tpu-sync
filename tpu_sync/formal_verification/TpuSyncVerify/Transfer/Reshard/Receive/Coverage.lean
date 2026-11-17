@@ -186,14 +186,17 @@ def paired : List (String × Recv × List Ev) :=
    ("ReshardReceiveSessionTest.FullHostMirrorAddressesPoolsInPlace",
       init [0, 0], [.onPoolReceived 1, .h2dIssue 1 true, .h2dReady 1, .h2dDone 1 true,
                     .onPoolReceived 0, .h2dIssue 0 true, .h2dReady 0, .h2dDone 0 true]),
-   -- A real two-pool reshard over TCP: each pool's only push stream lands it
-   -- (`CompleteIncomingPush` → `OnDataReceived`) and `RecordingH2dReceiverBase`
-   -- uploads it inline, still inside the stream's op.
+   -- A real two-pool reshard over TCP (and a one-pool reshard over Peregrine):
+   -- each pool's only push lands it (`CompleteIncomingPush` → `OnDataReceived`)
+   -- and `RecordingH2dReceiverBase` uploads it inline, still inside the op.
    ("ReshardSendSessionTest.PoolOrderInvertedFromStorageOrderPassesTransportValidateChunks",
       init [0, 0], [.pushBegin, .onPoolReceived 0, .h2dIssue 0 true, .h2dReady 0, .h2dDone 0 true,
                     .pushEnd true,
                     .pushBegin, .onPoolReceived 1, .h2dIssue 1 true, .h2dReady 1, .h2dDone 1 true,
                     .pushEnd true]),
+   ("ReshardSendSessionTest.PushesOverPeregrineWithScheduleEntryEndpoint",
+      init [0], [.pushBegin, .onPoolReceived 0, .h2dIssue 0 true, .h2dReady 0, .h2dDone 0 true,
+                 .pushEnd true]),
    ("PoolReshardRecvTest.FinishPoolReshardRecvRecordsDurationMetric",
       init [0], tr_pool_upload_ok),
    ("PoolReshardRecvTest.FinishPoolReshardRecvDoesNotRecordMetricOnFailure",
@@ -255,7 +258,7 @@ reachable branch:
   released arm after the finishing step (`Receive.lean`,
   "`reshard_finalizing_` latch in `FinishPoolH2d`").
 
-The fifteen test traces in `paired` reach **13 of 36**: `pushBegin`,
+The sixteen test traces in `paired` reach **13 of 36**: `pushBegin`,
 `pushEndOk` (no effect; settles), `pushEndFail` (drains, settles, errors),
 `poolReceivedLaunches`, `h2dIssueOk`, `h2dReady`, `h2dDoneMore` (no effect),
 `h2dDoneLast` (drains, settles; drains with a push open), `h2dDoneFail`

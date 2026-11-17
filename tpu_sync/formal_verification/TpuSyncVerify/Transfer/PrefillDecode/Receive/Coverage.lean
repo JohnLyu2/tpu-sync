@@ -200,12 +200,13 @@ Not replayable in this model, and why:
   `num_layers`) through `TransferReceiveSession::AcquireStagingSlot`; the
   session model is the full host mirror. Both are modelled and replayed in
   `PrefillDecode/LayerStaging.lean` (`LayerStaging/Traces.lean`).
-* The `HostMemoryTransferTest`s
-  (`kv_cache_manager_with_transfer_host_memory_test.cc`) drive a receive with
-  `destination = BlockLocation::kHost`, whose layers settle in
-  `TransferReceiveSession::SettleHostLayer` with no H2D copy; that path is a
-  documented boundary of this model (`Receive.lean` §"Host destination"), not
-  a branch of `step`.
+* The `HostMemoryTransferTest`s that start a read
+  (`kv_cache_manager_with_transfer_host_memory_test.cc`) and
+  `ControlHandshakeTest.StartReadOverPeregrinePropagatesConsumerPortAndCompletesPush`
+  drive a receive with `destination = BlockLocation::kHost`, whose layers
+  settle in `TransferReceiveSession::SettleHostLayer` with no H2D copy; that
+  path is a documented boundary of this model (`Receive.lean` §"Host
+  destination"), not a branch of `step`.
 * `RecvLifecycleTest.RedeliveredLayerDoesNotCompleteNetworkPhase` delivers the
   same layer twice, which A1 excludes (the model counts dispatches, not distinct
   layers; the C++ issues a copy for the duplicate and `dispatched_layers_`, a

@@ -226,6 +226,7 @@ def tr_claim_refreshes_ttl : List Ev :=
 /-- `(C++ test, trace)`, all from `RegGen.init`. -/
 def paired : List (String × List Ev) :=
   [("ReshardStackTest.FullPoolReshardFlowEmitsArmThenDispatch", tr_claim_two),
+   ("ReshardStackTest.RegisteredDestinationPeregrineEndpointsEmittedOnScheduleEntries", tr_claim_two),
    ("ReshardStackTest.GlobalSpaceSpansSplitAtPageBoundaries", tr_claim_two),
    ("ReshardStackTest.ClipDropsTrimsAndRebasesGlobalSpans", tr_claim_two),
    ("ReshardStackTest.WindowedRequestChainsOneSubTransferPerWindow", tr_four_windows_cancel),
@@ -334,8 +335,8 @@ def notReplayable : List (String × String) :=
 /-! ## Result
 
 The search exhausts the state space: **25 branches** (14 leaves × the status
-transitions each can make), every leaf of `Leaf` reachable. The 44 C++ tests
-in `paired` (50 traces) reach **all 25**, and every one of the seven
+transitions each can make), every leaf of `Leaf` reachable. The 45 C++ tests
+in `paired` (51 traces) reach **all 25**, and every one of the seven
 `Refusal` constructors is asserted (`registerLifecycle` on a tombstone and on a
 claimed generation, `registerConflict`, `claimCancelledOrEmpty` on a cancelled
 generation, `claimIncompatible`, `claimMissingUnit`, `abandonNotOwner`,

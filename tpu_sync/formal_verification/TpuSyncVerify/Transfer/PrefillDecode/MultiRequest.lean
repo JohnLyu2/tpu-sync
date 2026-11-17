@@ -66,18 +66,18 @@ request `idx`:
 <!-- source-map:begin -->
 | File | Symbol / anchor | Lines |
 |---|---|---|
-| `tpu_sync/core/staging_arena.cc` | `StagingBlockAllocator::Allocation::Reset` | `:387-398` |
-| `tpu_sync/core/staging_arena.cc` | `StagingBlockAllocator::AcquireLocked` | `:477-512` |
-| `tpu_sync/core/staging_arena.cc` | `StagingBlockAllocator::Acquire` | `:514-518` |
-| `tpu_sync/core/staging_arena.cc` | `StagingBlockAllocator::ReleaseSlot` | `:571-577` |
-| `tpu_sync/core/staging_arena.cc` | `StagingBlockAllocator::ReleaseDynamicBlocks` | `:579-587` |
-| `tpu_sync/kv_cache/transfer_send_session.cc` | `TransferSendSession::ReleaseStagingBlocksLocked` | `:224-228` |
-| `tpu_sync/kv_cache/transfer_receive_session.cc` | `TransferReceiveSession::ReleaseStagingLocked` | `:465-468` |
-| `tpu_sync/kv_cache/kv_cache_manager_with_transfer.cc` | `KVCacheManagerWithTransfer::NotifyForRead` | `:531-602` |
-| `tpu_sync/kv_cache/kv_cache_manager_with_transfer.cc` | `KVCacheManagerWithTransfer::StartRead(remote_endpoint)` | `:937-1069` |
-| `tpu_sync/kv_cache/kv_cache_manager_with_transfer.cc` | `KVCacheManagerWithTransfer::StartRead(remote_endpoint)` (`auto incumbent = sessions_.find(uuid);` .. `absl::Status inserted = EmplaceRecvSessionLocked(uuid, req_id, session);`) | `:997-1032` |
-| `tpu_sync/kv_cache/kv_cache_manager_with_transfer.cc` | `KVCacheManagerWithTransfer::RetireSettledSessionLocked` | `:470-529` |
-| `tpu_sync/kv_cache/kv_cache_manager_with_transfer.cc` | `KVCacheManagerWithTransfer::CompleteReadWithDetails` | `:1071-1134` |
+| `tpu_sync/core/staging_arena.cc` | `StagingBlockAllocator::Allocation::Reset` | `:389-400` |
+| `tpu_sync/core/staging_arena.cc` | `StagingBlockAllocator::AcquireLocked` | `:479-514` |
+| `tpu_sync/core/staging_arena.cc` | `StagingBlockAllocator::Acquire` | `:516-520` |
+| `tpu_sync/core/staging_arena.cc` | `StagingBlockAllocator::ReleaseSlot` | `:573-579` |
+| `tpu_sync/core/staging_arena.cc` | `StagingBlockAllocator::ReleaseDynamicBlocks` | `:581-589` |
+| `tpu_sync/kv_cache/transfer_send_session.cc` | `TransferSendSession::ReleaseStagingBlocksLocked` | `:225-229` |
+| `tpu_sync/kv_cache/transfer_receive_session.cc` | `TransferReceiveSession::ReleaseStagingLocked` | `:380-383` |
+| `tpu_sync/kv_cache/kv_cache_manager_with_transfer.cc` | `KVCacheManagerWithTransfer::NotifyForRead` | `:532-603` |
+| `tpu_sync/kv_cache/kv_cache_manager_with_transfer.cc` | `KVCacheManagerWithTransfer::StartRead(remote_endpoint)` | `:942-1074` |
+| `tpu_sync/kv_cache/kv_cache_manager_with_transfer.cc` | `KVCacheManagerWithTransfer::StartRead(remote_endpoint)` (`auto incumbent = sessions_.find(uuid);` .. `absl::Status inserted = EmplaceRecvSessionLocked(uuid, req_id, session);`) | `:1002-1037` |
+| `tpu_sync/kv_cache/kv_cache_manager_with_transfer.cc` | `KVCacheManagerWithTransfer::RetireSettledSessionLocked` | `:471-530` |
+| `tpu_sync/kv_cache/kv_cache_manager_with_transfer.cc` | `KVCacheManagerWithTransfer::CompleteReadWithDetails` | `:1076-1139` |
 <!-- source-map:end -->
 -/
 
