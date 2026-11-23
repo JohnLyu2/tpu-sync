@@ -6,13 +6,13 @@ callbacks and lock-scoped state machines across TPU HBM, host DRAM staging
 pools, and network peers. This directory holds Lean 4 models of those transfer
 data paths and machine-checked proofs about them.
 
-Each result below is a theorem about a model, and holds under the numbered
-assumptions the model's module lists. The two subsystem documents tabulate the
-assumptions and say which are discharged by another Lean module, which follow
-from C++ control flow, and which are left to the caller or the configuration;
-they also list what is not modelled.
-
 ## What is modelled
+
+Theorems hold on the models under numbered assumptions in each module. The
+subsystem docs ([prefill_decode.md](docs/transfer/prefill_decode.md),
+[reshard.md](docs/transfer/reshard.md)) state what is out of scope and tabulate
+each assumption — whether discharged by another Lean module, enforced by C++
+control flow, or left as an explicit assumption.
 
 **Prefill-to-decode transfer** — [prefill_decode.md](docs/transfer/prefill_decode.md)
 - C++: `TransferSendSession`, `TransferReceiveSession`, `StagingLayerManager`,
@@ -102,13 +102,10 @@ python3 tools/resolve_anchors.py --check
 is an evaluated check, not a theorem). The corpus has no `sorry`, declares no
 axiom and has no dependency beyond the Lean toolchain.
 
-`resolve_anchors.py --check` re-resolves every source-map table against the
-C++ in the working tree and reports stray raw line citations outside the
-tables. It writes nothing and exits non-zero on any mismatch, or if it finds no
-file to check. It locates the repository from the current directory and
-otherwise from its own path, so it needs the C++ sources under `tpu_sync/`
-alongside this directory. `--apply` rewrites the line spans after a C++ change;
-`python3 tools/resolve_anchors.py --help` describes every mode.
+`resolve_anchors.py --check` verifies every source-map table against the C++
+under `tpu_sync/` and flags stray line citations outside the tables (exiting
+non-zero on any mismatch). Use `--apply` to rewrite line spans after a C++
+change, or `--help` for all modes.
 
 To evaluate a snippet against the built models without adding a file:
 

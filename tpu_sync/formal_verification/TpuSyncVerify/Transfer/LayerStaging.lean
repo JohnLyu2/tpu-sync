@@ -567,8 +567,8 @@ def stagingLayerManagerTestChecks : Bool :=
              m2.acquire 1 true == some .cancelled && m2.lookup 1 == none &&
              m2.numFree == 1) : Option Bool) == some true)
 
-/-- Replay of `StagingLayerManagerTest` (`staging_test.cc`), every assertion of
-each test with the test's own slot counts and unit ids:
+/-- Replays the eleven deterministic tests in `StagingLayerManagerTest`
+(`staging_test.cc`) with each test's slot counts and unit ids:
 `ZeroSlotManagerFailsAcquire`, `AcquireLeasesSlotsInOrderAndLookupMatches`,
 `AcquireIsIdempotentForAlreadyLeasedUnit` (a past deadline is `timedOut = true`),
 `ReleaseReturnsSlotToTailOfFreeQueue`, `ReleaseAllEndsEveryLease`,

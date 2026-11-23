@@ -3,283 +3,129 @@ import TpuSyncVerify.Common.ModelCheck
 import TpuSyncVerify.Common.ListAux
 
 /-!
-# Request block registry generation lifecycle
+# Request block registry generation lifecycle (`RequestBlockRegistry`)
 
-Formal model and proofs of `RequestBlockRegistry`
-(`tpu_sync/kv_cache/reshard/request_block_registry.{h,cc}`), the controller-side
-state machine that manages `(req_id, uuid)` producer block generations across
-registration, multi-owner planning claims, claim abandonment, per-unit
-completion voting, and unclaimed cancellation tombstones.
+Models the controller-side `(req_id, uuid)` producer block lifecycle in
+`RequestBlockRegistry` (`reg.{h,cc}`): per-unit `Register`, multi-owner
+`LookupAndClaim`, owner-scoped `AbandonClaim`, full-set `Complete` voting,
+`CancelIfUnclaimed` tombstones, forced `Release`, and TTL purges
+(`PurgeExpired*`); composed into coordinator plans in
+`Reshard/{Coordinator,SubPlanChain}.lean` (`docs/transfer/reshard.md`).
 
-File aliases used in the source map below:
-`reg.h` / `reg.cc` (`tpu_sync/kv_cache/reshard/request_block_registry.{h,cc}`),
-`coord.cc` (`tpu_sync/kv_cache/reshard/reshard_coordinator.cc`),
-`planner.cc` (`tpu_sync/kv_cache/reshard/pool_reshard_planner.cc`),
-`reshard_service.cc` (`tpu_sync/kv_cache/reshard/reshard_service.cc`),
-`reshard_client.cc` (`tpu_sync/kv_cache/reshard/reshard_client.cc`), and
-`reshard_service_test.cc` (`tpu_sync/kv_cache/reshard/reshard_service_test.cc`).
+File aliases: `reg.{h,cc}` = `tpu_sync/kv_cache/reshard/request_block_registry.{h,cc}`,
+`reshard_service.cc` = `tpu_sync/kv_cache/reshard/reshard_service.cc`,
+`reshard_client.cc` = `tpu_sync/kv_cache/reshard/reshard_client.cc`,
+`reshard_service_test.cc` = `tpu_sync/kv_cache/reshard/reshard_service_test.cc`.
 
-  ## C++ anchorage
+## State (`RegGen`)
 
-  1. **Per-unit producer registration (`RequestBlockRegistry::Register` in
-     `tpu_sync/kv_cache/reshard/request_block_registry.cc`):**
-     Records `request_blocks_[(req_id, unit)]` with `uuid` and normalized
-     `block_ids` / `pool_spans`. Rejects if:
-     - `cancelled_` contains `(req_id, uuid)`
-       (`if (cancelled_.find(lifecycle_key) != cancelled_.end())`),
-     - `claimed_` contains `(req_id, uuid)`
-       (`if (claimed_.find(lifecycle_key) != claimed_.end())`), or
-     - `request_blocks_[(req_id, unit)]` already exists with a different payload
-       (`auto existing = request_blocks_.find(key);`; identical re-registration
-       overwrites the row with `registration.expires_at = now + ttl_s_;`,
-       `request_blocks_[key] = std::move(registration);`).
+| Field | C++ | Role |
+|---|---|---|
+| `registeredUnits` | `request_blocks_[(req_id, unit)]` | `(unit, nonEmptyBlocks)` rows under this `(req_id, uuid)` |
+| `claimedUnits` | `claimed_`, `claimed_units_[(req_id, uuid)]` | claimed source unit set (`some units` while claimed) |
+| `claimOwners` | `claimed_owners_[(req_id, uuid)]` | active planning `claim_owner` tokens sharing the snapshot |
+| `completedUnits` | `completed_units_[(req_id, uuid)].units` | producer units that have voted `Complete` |
+| `cancelled` | `cancelled_[(req_id, uuid)]` | unclaimed cancellation tombstone |
+| `retired` (ghost) | — | latches once `RetireLocked` fires (A4) |
 
-  2. **Claim linearization (`RequestBlockRegistry::LookupAndClaim` in
-     `tpu_sync/kv_cache/reshard/request_block_registry.cc`):**
-     Rejects if `cancelled_` contains `(req_id, uuid)`
-     (`if (cancelled_.find(lifecycle_key) != cancelled_.end())`), if
-     `claimed_units_` already holds a different source unit set
-     (`if (existing_units_it != claimed_units_.end() &&`), or if any requested
-     `unit ∈ units` is missing from `request_blocks_` or has a different `uuid`
-     (`for (const RaidenId& unit : units)`). Otherwise refreshes
-     `registration.expires_at = now + ttl_s_;` on every claimed
-     `request_blocks_` row (`for (const auto& row : claimed_rows)`), marks
-     `claimed_[(req_id, uuid)]`, sets `claimed_units_[(req_id, uuid)] = units`,
-     and inserts `claim_owner` into `claimed_owners_[(req_id, uuid)]`
-     (`claimed_[lifecycle_key] = now + ttl_s_;` ..
-     `claimed_owners_[lifecycle_key].insert(claim_owner);`). If all `units` have
-     already voted in `completed_units_`, calls `RetireLocked`
-     (`if (completion_it != completed_units_.end())`).
+## Events (`Ev`)
 
-  3. **Owner-scoped claim rollback (`RequestBlockRegistry::AbandonClaim` in
-     `tpu_sync/kv_cache/reshard/request_block_registry.cc`):**
-     Removes `claim_owner` from `claimed_owners_[(req_id, uuid)]`; only when
-     `claimed_owners_` becomes empty does it erase `claimed_`, `claimed_units_`,
-     and `claimed_owners_` (`if (owner_it->second.empty())`), allowing pipelined
-     destination stages to share one source snapshot claim
-     (`RequestBlockRegistry` `claimed_owners_` in `request_block_registry.h`).
+| Event | C++ |
+|---|---|
+| `register unit nonEmpty` | `RequestBlockRegistry::Register` (rejects cancelled, claimed, or conflicting payload; refreshes identical row) |
+| `lookupAndClaim owner units` | `RequestBlockRegistry::LookupAndClaim` (claims snapshot, refreshes row TTLs, or retires if all voted) |
+| `abandonClaim owner` | `RequestBlockRegistry::AbandonClaim` (drops claim only when `claimed_owners_` becomes empty) |
+| `complete unit` | `RequestBlockRegistry::Complete` (rejects pre-claim non-empty vote; retires once `all_voted`) |
+| `cancelIfUnclaimed` | `RequestBlockRegistry::CancelIfUnclaimed` (no-op if claimed; else erases rows and sets tombstone) |
+| `release` | `RequestBlockRegistry::Release` (`RetireLocked`) |
 
-  4. **Full-set completion voting (`RequestBlockRegistry::Complete` in
-     `tpu_sync/kv_cache/reshard/request_block_registry.cc`):**
-     Rejects pre-claim completion of a non-empty registration
-     (`if (!has_expected && has_registration &&`). Returns `0` without changing
-     any map when `unit` has no registration under this `uuid` and is not in
-     `claimed_units_` (`if (!registration_matches && !unit_expected)`).
-     Otherwise inserts `unit` into
-     `completed_units_[(req_id, uuid)].units`
-     (`completion.units.insert(unit);`), and when `claimed_units_` is present
-     and every expected unit has voted (`if (has_expected)` / `all_voted`),
-     calls `RequestBlockRegistry::RetireLocked` to erase all `request_blocks_`
-     rows and lifecycle maps for `(req_id, uuid)`.
+## Lock scopes
 
-  5. **Cancellation tombstone (`RequestBlockRegistry::CancelIfUnclaimed` in
-     `tpu_sync/kv_cache/reshard/request_block_registry.cc`):**
-     Returns `true` immediately if already in `cancelled_`
-     (`if (cancelled_.find(lifecycle_key) != cancelled_.end())`), returns
-     `false` without modifying state if `claimed_` contains `(req_id, uuid)`
-     (`if (claimed_.find(lifecycle_key) != claimed_.end())`), and otherwise
-     records a tombstone in `cancelled_` while erasing any unclaimed
-     `request_blocks_` and lifecycle entries
-     (`cancelled_[lifecycle_key] = now + ttl_s_;` .. `return true;`).
+Every mutable map of `RequestBlockRegistry` is `ABSL_GUARDED_BY(mu_)` (shared
+with `WorkUnitDirectory`):
 
-  6. **TTL expiration (`RequestBlockRegistry::PurgeExpiredRequestBlocksLocked` /
-     `RequestBlockRegistry::PurgeExpiredLifecycleLocked` in
-     `tpu_sync/kv_cache/reshard/request_block_registry.cc`):**
-     Sweeps expired registrations, claims, and tombstones; claiming a generation
-     refreshes its claimed rows' `expires_at` alongside `claimed_` (Part V,
-     `purgeExpiredAll_inv`, `trace_single_stage_votes_retire_multi_owner_claim`,
-     `trace_claim_refreshes_registration_ttl_while_failed_claim_does_not`, and
-     mutant `mutant_split_ttl_purges_request_blocks_while_claim_active`).
+| Event | Lock scopes |
+|---|---|
+| `register` | 1 deciding `RequestBlockRegistry::mu_` scope (purges, checks, insert); optional prior manifest-snapshot `mu_` scope touches no registry map |
+| `lookupAndClaim`, `complete`, `release` | 1 `RequestBlockRegistry::mu_` scope each (running `PurgeExpiredRequestBlocksLocked` and `PurgeExpiredLifecycleLocked` on entry) |
+| `cancelIfUnclaimed` | 1 `RequestBlockRegistry::mu_` scope (running `PurgeExpiredLifecycleLocked` on entry) |
+| `abandonClaim` | 1 `RequestBlockRegistry::mu_` scope |
 
-  ## Lock scopes
+## Assumptions (Scope)
 
-  Every mutable map of `RequestBlockRegistry` (`request_blocks_`, `claimed_`,
-  `claimed_units_`, `claimed_owners_`, `completed_units_`, and `cancelled_`) is
-  `ABSL_GUARDED_BY(mu_)` (the controller mutex shared with `WorkUnitDirectory`).
+1. **A1 — Non-empty deduplicated `units` in `lookupAndClaim`.** Callers reject
+   empty `src_units` (`StartPoolReshard`) and duplicate `src_units`
+   (`BuildPoolReshardPlan`, `Coordinator.lean`), matching C++ `std::set` equality.
+2. **A2 — Pre-claim `Complete` checks `block_ids`.** `nonEmpty : Bool` abstracts
+   `!block_ids.empty()` in `RequestBlockRegistry::Complete` (callers populate
+   `block_ids` alongside or instead of `pool_spans`).
+3. **A3 — No worker re-registration (`InvalidateUnitLocked`).**
+   `HandleRaidenCommand` (`COMMAND_REGISTER_WORK_UNIT`) erases a unit's
+   `request_blocks_` rows while keeping `claimed_` active; excluded from this
+   single-worker-generation model.
+4. **A4 — No re-registration after `RetireLocked`.** `RetireLocked` keeps no
+   tombstone in C++, so a late `Register` can recreate `(req_id, uuid)`; ghost
+   `retired` latches retirement for one generation.
+5. **A5 — Per-generation TTL purges.** `purgeExpiredRequestBlocks` and
+   `purgeExpiredLifecycle` clear all rows or lifecycle maps of the generation at
+   once, coarser than C++ per-row / independent map `expires_at` timestamps.
 
-  | Event | `mu_` scopes | Between them |
-  |---|---|---|
-  | `register` | 1 deciding `RequestBlockRegistry::mu_` scope (`PurgeExpiredRequestBlocksLocked`, `PurgeExpiredLifecycleLocked`, `cancelled_` / `claimed_` checks, `request_blocks_` insertion); when `pool_spans` is non-empty, `Register` takes `mu_` once beforehand only to snapshot `directory_->PoolManifestLocked(unit)` | the manifest snapshot touches none of the registry maps |
-  | `lookupAndClaim`, `complete`, `release` | 1 `RequestBlockRegistry::mu_` scope (each runs `PurgeExpiredRequestBlocksLocked` and `PurgeExpiredLifecycleLocked` on entry) | — |
-  | `cancelIfUnclaimed` | 1 `RequestBlockRegistry::mu_` scope (runs `PurgeExpiredLifecycleLocked` on entry) | — |
-  | `abandonClaim` | 1 `RequestBlockRegistry::mu_` scope | — |
+## Properties
 
-  ## Scope and Abstractions
+* `reachable_safe` (`Inv`): `ClaimOwnersConsistent` (`claimedUnits.isSome ↔
+  claimOwners ≠ []` and claimed units registered, under A3), `TombstoneClean` &
+  `tombstone_blocks_register_and_claim`, `claimed_blocks_register_and_cancel`,
+  `abandonClaim_preserves_when_other_owner_present`, `RetiredClean` (under A4),
+  and `PartialVotesNotAllVoted` & `complete_retires_iff_all_claimed_voted`.
+* TTL & traces: `purgeExpiredAll_inv`,
+  `trace_single_stage_votes_retire_multi_owner_claim` (`Complete` keyed by
+  `(req_id, uuid)` retires sibling owners' claims),
+  `trace_claim_refreshes_registration_ttl_while_failed_claim_does_not`, and
+  `mutant_split_ttl_purges_request_blocks_while_claim_active`.
+* Branch coverage (`Registry/Coverage.lean`): 45 `ReshardStackTest` cases (51
+  traces) reach all 25 branches of `RegGen.step` and assert all 7 `Refusal` arms.
 
-  1. **Caller-enforced non-empty, deduplicated `units` vs. C++ set comparison:**
-     `RegGen.step` rejects an empty `units` list in `.lookupAndClaim`
-     (`units.isEmpty`) and `compatibleClaim` compares `existing == units` as a
-     canonical list. In C++, `RequestBlockRegistry::Register` accepts an empty
-     registration and `RequestBlockRegistry::LookupAndClaim` itself does not
-     reject empty `units`, instead converting `units` into
-     `std::set<RaidenId, RaidenIdLess> claimed_units(units.begin(), units.end());`
-     before comparing `existing_units_it->second != claimed_units`; non-empty
-     and duplicate-free `src_units` are enforced by the callers
-     (`ReshardCoordinator::StartPoolReshard` rejects `args.src_units.empty()`,
-     and `BuildPoolReshardPlan` rejects duplicate `request.src_units` before
-     calling `LookupAndClaim`), so canonical sorted/deduplicated `units` lists
-     in Lean match C++'s `std::set` equality.
-  2. **Pre-claim `Complete` guard checks `block_ids` only:**
-     `RegGen.step` abstracts a registration's payload emptiness as
-     `nonEmpty : Bool` and rejects pre-claim `.complete` when `nonEmpty = true`.
-     In `RequestBlockRegistry::Complete`, the pre-claim guard checks
-     `!registration_it->second.block_ids.empty()` only (not `pool_spans`),
-     matching `nonEmpty = !block_ids.empty()` because callers populate
-     `block_ids` alongside or instead of `pool_spans`.
-  3. **Worker-restart invalidation (`InvalidateUnitLocked`) outside scope:**
-     `RequestBlockRegistry::InvalidateUnitLocked` (invoked under the shared
-     controller lock when a worker re-registers in
-     `ReshardService::HandleRaidenCommand` for `COMMAND_REGISTER_WORK_UNIT`,
-     erasing `request_blocks_` entries for `unit` while leaving `claimed_`,
-     `claimed_units_`, `claimed_owners_`, `completed_units_`, and `cancelled_`
-     in place) is outside this single-worker-generation model. In the C++ it
-     leaves a claimed generation with a claimed unit that has no
-     `request_blocks_` row (`status = claimed` with the unit unregistered), in
-     which a sibling stage's `LookupAndClaim` fails with
-     `"Missing producer block registration"`; `ClaimOwnersConsistent` is
-     therefore a statement about executions without worker re-registration.
-  4. **No re-registration after `RetireLocked`:** `RegGen.retired` is a
-     single-generation latch, and `RegGen.step` refuses `.register` once it is
-     set. `RequestBlockRegistry::RetireLocked` erases every map entry of the
-     `(req_id, uuid)` and records nothing, so in the C++ a later
-     `Register(req_id, uuid, ...)` passes the `cancelled_` / `claimed_` checks
-     and inserts a row that lives until its TTL and can be claimed again.
-     Nothing in `RequestBlockRegistry` or the cited callers prevents such a
-     late duplicate `Register`; the model assumes it does not happen, and
-     `RetiredClean` is a property of the latch under that assumption.
-  5. **TTL purges are per-generation and all-or-nothing:** see Part V
-     (`purgeExpiredRequestBlocks`, `purgeExpiredLifecycle`) for the two places
-     where the C++ expiries are finer-grained than the helpers.
+## Source map
 
-  ## Main results
-
-  - `reachable_safe` (`Inv`): proves inductively across all reachable registry
-    states that:
-    1. `ClaimOwnersConsistent`: `claimedUnits.isSome ↔ claimOwners ≠ []`, and
-       every claimed unit is registered in `registeredUnits` (in executions
-       without worker re-registration, `InvalidateUnitLocked`; Scope item 3).
-    2. `TombstoneClean` & `tombstone_blocks_register_and_claim`: when
-       `cancelled = true`, `registeredUnits = []`, `claimedUnits = none`, and
-       `claimOwners = []`, and any subsequent `register` or `lookupAndClaim`
-       is rejected.
-    3. `claimed_blocks_register_and_cancel`: while `claimedUnits = some units`,
-       `register` is rejected and `cancelIfUnclaimed` cannot cancel or erase the
-       registered producer blocks.
-    4. `RetiredClean` & `PartialVotesNotAllVoted`: once `retired = true`,
-       `registeredUnits = []`, `claimedUnits = none`, and `claimOwners = []`
-       (the model has no re-registration after `RetireLocked`; in the C++ this
-       holds until the same `(req_id, uuid)` is registered again, Scope item 4);
-       while `claimedUnits = some expected`, `allVoted expected completedUnits = false`,
-       and `Complete` retires the generation only when every unit in `claimedUnits`
-       has voted (`complete_retires_iff_all_claimed_voted`).
-  - `purgeExpiredAll_inv`, `trace_single_stage_votes_retire_multi_owner_claim`,
-    `trace_claim_refreshes_registration_ttl_while_failed_claim_does_not`, and
-    mutant `mutant_split_ttl_purges_request_blocks_while_claim_active`.
-
-  ## Branch coverage
-
-  `Registry/Coverage.lean`: 25 branches of `RegGen.step` over `checkEvents`
-  (every leaf live); the 45 `ReshardStackTest` cases (51 traces) that drive the
-  registry through `ReshardService`'s controller commands or
-  `BuildPoolReshardPlan` / `RunSubPlan`'s claim and abandon reach all 25, and
-  assert every one of the seven `Refusal` constructors (remaining suites and
-  pre-lock input-validation rejections in `reshard_service_test.cc` are listed
-  in `notReplayable`).
-
-  ## Source map
-
-  <!-- source-map:begin -->
-  | File | Symbol / anchor | Lines |
-  |------|-----------------|-------|
-  | `reg.h` | `RequestBlockStatus` | `:82-87` |
-  | `reg.h` | `RequestBlockRegistry` (`struct Completions {`) | `:123-126` |
-  | `reg.h` | `RequestBlockRegistry` (`std::map<BlockKey, RequestBlockRegistration, BlockKeyLess> request_blocks_` .. `std::map<LifecycleKey, double> cancelled_`) | `:139-150` |
-  | `reg.cc` | `RequestBlockRegistry::PurgeExpiredRequestBlocksLocked` | `:61-69` |
-  | `reg.cc` | `RequestBlockRegistry::PurgeExpiredLifecycleLocked` | `:71-96` |
-  | `reg.cc` | `RequestBlockRegistry::RetireLocked` | `:98-116` |
-  | `reg.cc` | `RequestBlockRegistry::Register` | `:118-300` |
-  | `reg.cc` | `RequestBlockRegistry::Register` (`manifest = directory_->PoolManifestLocked(unit);`) | `:149` |
-  | `reg.cc` | `RequestBlockRegistry::Register` (`registration.expires_at = now + ttl_s_;`) | `:263` |
-  | `reg.cc` | `RequestBlockRegistry::Register` (`if (cancelled_.find(lifecycle_key) != cancelled_.end())`) | `:276-280` |
-  | `reg.cc` | `RequestBlockRegistry::Register` (`if (claimed_.find(lifecycle_key) != claimed_.end())`) | `:281-285` |
-  | `reg.cc` | `RequestBlockRegistry::Register` (`auto existing = request_blocks_.find(key);` .. `request_blocks_[key] = std::move(registration);`) | `:286-298` |
-  | `reg.cc` | `RequestBlockRegistry::Release` | `:302-315` |
-  | `reg.cc` | `RequestBlockRegistry::Complete` | `:317-371` |
-  | `reg.cc` | `RequestBlockRegistry::Complete` (`if (!has_expected && has_registration &&`) | `:335-341` |
-  | `reg.cc` | `RequestBlockRegistry::Complete` (`if (!registration_matches && !unit_expected)`) | `:346-350` |
-  | `reg.cc` | `RequestBlockRegistry::Complete` (`if (has_expected)`) | `:358-369` |
-  | `reg.cc` | `RequestBlockRegistry::CancelIfUnclaimed` | `:373-405` |
-  | `reg.cc` | `RequestBlockRegistry::CancelIfUnclaimed` (`if (cancelled_.find(lifecycle_key) != cancelled_.end())`) | `:385-387` |
-  | `reg.cc` | `RequestBlockRegistry::CancelIfUnclaimed` (`if (claimed_.find(lifecycle_key) != claimed_.end())`) | `:388-390` |
-  | `reg.cc` | `RequestBlockRegistry::CancelIfUnclaimed` (`cancelled_[lifecycle_key] = now + ttl_s_;` .. `return true;`) | `:391-404` |
-  | `reg.cc` | `RequestBlockRegistry::Status` | `:407-436` |
-  | `reg.cc` | `RequestBlockRegistry::LookupAndClaim` | `:439-501` |
-  | `reg.cc` | `RequestBlockRegistry::LookupAndClaim` (`if (cancelled_.find(lifecycle_key) != cancelled_.end())`) | `:448-452` |
-  | `reg.cc` | `RequestBlockRegistry::LookupAndClaim` (`std::set<RaidenId, RaidenIdLess> claimed_units(units.begin(), units.end());`) | `:453` |
-  | `reg.cc` | `RequestBlockRegistry::LookupAndClaim` (`if (existing_units_it != claimed_units_.end() &&`) | `:455-460` |
-  | `reg.cc` | `RequestBlockRegistry::LookupAndClaim` (`for (const RaidenId& unit : units)`) | `:463-471` |
-  | `reg.cc` | `RequestBlockRegistry::LookupAndClaim` (`for (const auto& row : claimed_rows)`) | `:478-482` |
-  | `reg.cc` | `RequestBlockRegistry::LookupAndClaim` (`claimed_[lifecycle_key] = now + ttl_s_;` .. `claimed_owners_[lifecycle_key].insert(claim_owner);`) | `:483-485` |
-  | `reg.cc` | `RequestBlockRegistry::LookupAndClaim` (`if (completion_it != completed_units_.end())`) | `:487-499` |
-  | `reg.cc` | `RequestBlockRegistry::AbandonClaim` | `:503-519` |
-  | `reg.cc` | `RequestBlockRegistry::AbandonClaim` (`if (owner_it->second.empty())`) | `:513-517` |
-  | `reg.cc` | `RequestBlockRegistry::InvalidateUnitLocked` | `:521-529` |
-  | `coord.cc` | `ReshardCoordinator::StartPoolReshard` (`if (args.src_units.empty())`) | `:479-481` |
-  | `coord.cc` | `ReshardCoordinator::RunSubPlan` | `:681-935` |
-  | `planner.cc` | `BuildPoolReshardPlan` (`if (unique_src.size() != request.src_units.size())`) | `:660-663` |
-  | `reshard_service.cc` | `ReshardService::HandleControllerCommand` | `:167-353` |
-  | `reshard_service.cc` | `ReshardService::HandleRaidenCommand` (`registry_->InvalidateUnitLocked(registration.unit);`) | `:417` |
-  | `reshard_client.cc` | `ReshardClient::BuildReleaseRequestBlocks` | `:182-192` |
-  | `reshard_service_test.cc` | `ReshardStackTest.FullPoolReshardFlowEmitsArmThenDispatch` | `:806-880` |
-  | `reshard_service_test.cc` | `ReshardStackTest.RegisteredDestinationPeregrineEndpointsEmittedOnScheduleEntries` | `:882-913` |
-  | `reshard_service_test.cc` | `ReshardStackTest.GlobalSpaceSpansSplitAtPageBoundaries` | `:915-956` |
-  | `reshard_service_test.cc` | `ReshardStackTest.ClipDropsTrimsAndRebasesGlobalSpans` | `:958-1014` |
-  | `reshard_service_test.cc` | `ReshardStackTest.WindowedRequestChainsOneSubTransferPerWindow` | `:1136-1196` |
-  | `reshard_service_test.cc` | `ReshardStackTest.WindowClipsStraddlingSpansAtWindowBoundaries` | `:1198-1283` |
-  | `reshard_service_test.cc` | `ReshardStackTest.WindowComposesWithPrefixClip` | `:1285-1322` |
-  | `reshard_service_test.cc` | `ReshardStackTest.ChainedArmRetriesWhileReceiverStagingIsBusy` | `:1324-1349` |
-  | `reshard_service_test.cc` | `ReshardStackTest.ChainedRequestStaysInProgressUntilTheChainEnds` | `:1351-1373` |
-  | `reshard_service_test.cc` | `ReshardStackTest.ChainedArmFailureMarksTheTransferFailed` | `:1375-1397` |
-  | `reshard_service_test.cc` | `ReshardStackTest.ClipValidationFailsClosed` | `:1399-1432` |
-  | `reshard_service_test.cc` | `ReshardStackTest.ClipRejectsPageIndexedDeclarations` | `:1434-1446` |
-  | `reshard_service_test.cc` | `ReshardStackTest.MissingRegistrationKeepsContractString` | `:1448-1458` |
-  | `reshard_service_test.cc` | `ReshardStackTest.ArmFailureAbandonsClaimAndSkipsSenders` | `:1460-1476` |
-  | `reshard_service_test.cc` | `ReshardStackTest.CancelTombstoneBlocksLateRegistration` | `:1478-1506` |
-  | `reshard_service_test.cc` | `ReshardStackTest.RequestBlockStatusProbeTracksLifecycle` | `:1508-1572` |
-  | `reshard_service_test.cc` | `ReshardStackTest.CompletionVotesRetireAfterClaim` | `:1574-1597` |
-  | `reshard_service_test.cc` | `ReshardStackTest.TtlPurgesExpiredRegistrations` | `:1599-1607` |
-  | `reshard_service_test.cc` | `ReshardStackTest.TwoDestinationsArmEachThenDispatchSendersOnce` | `:1610-1680` |
-  | `reshard_service_test.cc` | `ReshardStackTest.SubsetSourceManifestsPairPoolsByTag` | `:1682-1821` |
-  | `reshard_service_test.cc` | `ReshardStackTest.PipelinedDestinationStagesShareOneRequestClaim` | `:1823-1848` |
-  | `reshard_service_test.cc` | `ReshardStackTest.AbandonedStageLeavesTheSiblingClaimInPlace` | `:1850-1877` |
-  | `reshard_service_test.cc` | `ReshardStackTest.AbandoningTheLastStageFreesTheClaim` | `:1879-1906` |
-  | `reshard_service_test.cc` | `ReshardStackTest.SpansForAnUnregisteredTagAreRefusedAtRegistration` | `:1908-1933` |
-  | `reshard_service_test.cc` | `ReshardStackTest.SourceTagsAbsentOnTheDestinationAreIgnored` | `:1935-2016` |
-  | `reshard_service_test.cc` | `ReshardStackTest.MismatchedDestinationsFailClosed` | `:2018-2056` |
-  | `reshard_service_test.cc` | `ReshardStackTest.TwoDestinationsShardedSpansRouteBytesPerReceiver` | `:2061-2126` |
-  | `reshard_service_test.cc` | `ReshardStackTest.StridedGlobalSpansStayOneEntryPerDestination` | `:2128-2183` |
-  | `reshard_service_test.cc` | `ReshardStackTest.StridedGlobalSpansClipByWholePages` | `:2185-2216` |
-  | `reshard_service_test.cc` | `ReshardStackTest.StridedGlobalSpansMustStayInsideOnePage` | `:2218-2228` |
-  | `reshard_service_test.cc` | `ReshardStackTest.ShardedSpanOrdinalOutOfRangeFailsClosed` | `:2230-2245` |
-  | `reshard_service_test.cc` | `ReshardStackTest.ShardedDestinationWithoutCoverageFailsClosed` | `:2247-2260` |
-  | `reshard_service_test.cc` | `ReshardStackTest.ShardedNonUniformExtentsFailClosed` | `:2262-2276` |
-  | `reshard_service_test.cc` | `ReshardStackTest.NegativeOrdinalRejectedAtRegistration` | `:2278-2284` |
-  | `reshard_service_test.cc` | `ReshardStackTest.ReplicatedAndRoutedSpansCombine` | `:2289-2321` |
-  | `reshard_service_test.cc` | `ReshardStackTest.LegacyCommandsFailClosed` | `:2323-2334` |
-  | `reshard_service_test.cc` | `ReshardStackTest.UnsetTransferStreamsPlansOneStreamPerSourceRank` | `:2363-2383` |
-  | `reshard_service_test.cc` | `ReshardStackTest.TransferStreamsEnvCapsPlanStreamsAndExpectedPushes` | `:2385-2405` |
-  | `reshard_service_test.cc` | `ReshardStackTest.ExplicitPlanParallelismOverridesTransferStreamsEnv` | `:2407-2424` |
-  | `reshard_service_test.cc` | `ReshardStackTest.InvalidTransferStreamsEnvFailsThePlan` | `:2426-2441` |
-  | `reshard_service_test.cc` | `ReshardStackTest.DuplicateRegistrationRefreshesTtlWhileConflictsAndPostClaimWritesFail` | `:2443-2474` |
-  | `reshard_service_test.cc` | `ReshardStackTest.IncompatibleClaimUnitSetAndNonOwnerAbandonPreserveClaim` | `:2476-2505` |
-  | `reshard_service_test.cc` | `ReshardStackTest.CompletionNoOpsAndPreClaimGuard` | `:2507-2569` |
-  | `reshard_service_test.cc` | `ReshardStackTest.EmptyRegistrationCompletesBeforeClaimAndRetiresOnClaim` | `:2571-2598` |
-  | `reshard_service_test.cc` | `ReshardStackTest.ForcedReleaseClearsEveryLifecycleState` | `:2600-2663` |
-  | `reshard_service_test.cc` | `ReshardStackTest.TwoDestinationsOneArmRefusalAbandonsClaimAndSkipsSenders` | `:2665-2703` |
-  | `reshard_service_test.cc` | `ReshardStackTest.SenderDispatchFailurePropagatesErrorAfterReceiverArm` | `:2705-2741` |
-  | `reshard_service_test.cc` | `ReshardStackTest.ClaimRefreshesRegistrationTtlForSiblingStageAndCompletion` | `:2743-2786` |
-  | `reshard_service_test.cc` | `ReshardStackTest.FailedClaimDoesNotRefreshPartialRegistrationTtl` | `:2788-2806` |
-  <!-- source-map:end -->
+<!-- source-map:begin -->
+| File | Symbol / anchor | Lines |
+|------|-----------------|-------|
+| `reg.h` | `RequestBlockStatus` | `:82-87` |
+| `reg.h` | `RequestBlockRegistry` (`struct Completions {`) | `:123-126` |
+| `reg.h` | `RequestBlockRegistry` (`std::map<BlockKey, RequestBlockRegistration, BlockKeyLess> request_blocks_` .. `std::map<LifecycleKey, double> cancelled_`) | `:139-150` |
+| `reg.cc` | `RequestBlockRegistry::PurgeExpiredRequestBlocksLocked` | `:61-69` |
+| `reg.cc` | `RequestBlockRegistry::PurgeExpiredLifecycleLocked` | `:71-96` |
+| `reg.cc` | `RequestBlockRegistry::RetireLocked` | `:98-116` |
+| `reg.cc` | `RequestBlockRegistry::Register` | `:118-300` |
+| `reg.cc` | `RequestBlockRegistry::Release` | `:302-315` |
+| `reg.cc` | `RequestBlockRegistry::Complete` | `:317-371` |
+| `reg.cc` | `RequestBlockRegistry::CancelIfUnclaimed` | `:373-405` |
+| `reg.cc` | `RequestBlockRegistry::Status` | `:407-436` |
+| `reg.cc` | `RequestBlockRegistry::LookupAndClaim` | `:439-501` |
+| `reg.cc` | `RequestBlockRegistry::AbandonClaim` | `:503-519` |
+| `reg.cc` | `RequestBlockRegistry::InvalidateUnitLocked` | `:521-529` |
+| `reshard_service.cc` | `ReshardService::HandleControllerCommand` | `:167-353` |
+| `reshard_service.cc` | `ReshardService::HandleRaidenCommand` (`registry_->InvalidateUnitLocked(registration.unit);`) | `:417` |
+| `reshard_client.cc` | `ReshardClient::BuildReleaseRequestBlocks` | `:182-192` |
+| `reshard_service_test.cc` | `ReshardStackTest.CancelTombstoneBlocksLateRegistration` | `:1478-1506` |
+| `reshard_service_test.cc` | `ReshardStackTest.RequestBlockStatusProbeTracksLifecycle` | `:1508-1572` |
+| `reshard_service_test.cc` | `ReshardStackTest.CompletionVotesRetireAfterClaim` | `:1574-1597` |
+| `reshard_service_test.cc` | `ReshardStackTest.TtlPurgesExpiredRegistrations` | `:1599-1607` |
+| `reshard_service_test.cc` | `ReshardStackTest.PipelinedDestinationStagesShareOneRequestClaim` | `:1823-1848` |
+| `reshard_service_test.cc` | `ReshardStackTest.AbandonedStageLeavesTheSiblingClaimInPlace` | `:1850-1877` |
+| `reshard_service_test.cc` | `ReshardStackTest.AbandoningTheLastStageFreesTheClaim` | `:1879-1906` |
+| `reshard_service_test.cc` | `ReshardStackTest.SpansForAnUnregisteredTagAreRefusedAtRegistration` | `:1908-1933` |
+| `reshard_service_test.cc` | `ReshardStackTest.StridedGlobalSpansClipByWholePages` | `:2185-2216` |
+| `reshard_service_test.cc` | `ReshardStackTest.NegativeOrdinalRejectedAtRegistration` | `:2278-2284` |
+| `reshard_service_test.cc` | `ReshardStackTest.LegacyCommandsFailClosed` | `:2323-2334` |
+| `reshard_service_test.cc` | `ReshardStackTest.DuplicateRegistrationRefreshesTtlWhileConflictsAndPostClaimWritesFail` | `:2443-2474` |
+| `reshard_service_test.cc` | `ReshardStackTest.IncompatibleClaimUnitSetAndNonOwnerAbandonPreserveClaim` | `:2476-2505` |
+| `reshard_service_test.cc` | `ReshardStackTest.CompletionNoOpsAndPreClaimGuard` | `:2507-2569` |
+| `reshard_service_test.cc` | `ReshardStackTest.EmptyRegistrationCompletesBeforeClaimAndRetiresOnClaim` | `:2571-2598` |
+| `reshard_service_test.cc` | `ReshardStackTest.ForcedReleaseClearsEveryLifecycleState` | `:2600-2663` |
+| `reshard_service_test.cc` | `ReshardStackTest.ClaimRefreshesRegistrationTtlForSiblingStageAndCompletion` | `:2743-2786` |
+| `reshard_service_test.cc` | `ReshardStackTest.FailedClaimDoesNotRefreshPartialRegistrationTtl` | `:2788-2806` |
+<!-- source-map:end -->
 -/
 
 namespace TpuSyncVerify.Transfer.Reshard.Registry
@@ -824,15 +670,12 @@ theorem complete_retires_iff_all_claimed_voted {s s' : RegGen} {expected : List 
     simp only [Bool.not_eq_true] at hnot_all
     simp [hnot_ret, hnot_all]
 
-/-! ## Part IV — Concrete `decide` Traces (`reshard_service_test.cc` Parity) and Mutants -/
+/-! ## Part IV — Replay traces and mutants -/
 
-/-- Happy-path 2-unit producer registration, multi-owner pipelined claim,
-single-owner abandon (claim survives), and 2-unit completion voting that retires
-only on the second vote (`RequestBlockRegistry` in `request_block_registry.cc`,
-`ReshardStackTest.CompletionVotesRetireAfterClaim`,
+/-- Replays `ReshardStackTest.CompletionVotesRetireAfterClaim`,
 `ReshardStackTest.PipelinedDestinationStagesShareOneRequestClaim`, and
-`ReshardStackTest.AbandonedStageLeavesTheSiblingClaimInPlace` in
-`reshard_service_test.cc`). -/
+`ReshardStackTest.AbandonedStageLeavesTheSiblingClaimInPlace`: multi-owner claim
+survives one owner abandoning and retires only once both claimed units vote. -/
 def registryHappyTrace : List Ev :=
   [ .register 0 true
   , .register 1 true
@@ -848,25 +691,16 @@ theorem trace_registry_multi_owner_and_voting :
       some (.unknown, none, [], true) := by
   decide
 
-/-- Replay of `ReshardStackTest.CompletionVotesRetireAfterClaim`
-(`tpu_sync/kv_cache/reshard/reshard_service_test.cc`):
-After the first of two claimed units votes (`complete 0`), the generation is
-still `.claimed` and `retired = false` (`"0"` rows retired); when the second
-unit votes (`complete 1`), `RetireLocked` fires (`retired = true`,
-`registeredUnits = []`, `"2"` rows retired). -/
+/-- Replays `ReshardStackTest.CompletionVotesRetireAfterClaim`: after the first
+of two claimed units votes, the generation remains `.claimed` (`retired = false`). -/
 theorem trace_partial_vote_does_not_retire :
     (RegGen.sys.run (registryHappyTrace.take 6)).map
       (fun s => (s.status, s.claimedUnits, s.completedUnits, s.retired)) =
       some (.claimed, some [0, 1], [0], false) := by
   decide
 
-/-- Replay of `ReshardStackTest.CancelTombstoneBlocksLateRegistration`
-(`tpu_sync/kv_cache/reshard/reshard_service_test.cc`) and
-`RequestBlockRegistry::Register`, `CancelIfUnclaimed`, and `LookupAndClaim`:
-1. Cancelling an unclaimed generation before any producer registers or after
-   partial registration records a `.cancelled` tombstone.
-2. Any late producer `register` or `lookupAndClaim` against the cancelled
-   `(req_id, uuid)` is rejected (`none`). -/
+/-- Replays `ReshardStackTest.CancelTombstoneBlocksLateRegistration`: cancelling
+an unclaimed generation records `.cancelled` and rejects late `register` or `lookupAndClaim`. -/
 theorem trace_tombstone_blocks_late_register_and_claim :
     ((RegGen.sys.run [.cancelIfUnclaimed]).map
       (fun s => (s.status, RegGen.step s (.register 0 true))) =
@@ -880,15 +714,8 @@ theorem trace_tombstone_blocks_late_register_and_claim :
       some (.cancelled, [], none, none)) := by
   decide
 
-/-- Replay of `ReshardStackTest.RequestBlockStatusProbeTracksLifecycle`
-(`tpu_sync/kv_cache/reshard/reshard_service_test.cc`):
-1. Never registered (`RegGen.init`) reads as `.unknown`.
-2. Registered and unclaimed (`[.register 0 true]`) reads as `.registered`.
-3. Release-only cancel (`[.register 0 true, .cancelIfUnclaimed]`) erases the row
-   and reads as `.cancelled`.
-4. Claimed registration (`[.register 0 true, .register 1 true,
-   .lookupAndClaim 101 [0, 1]]`) reads as `.claimed` and refuses cancellation
-   (staying `.claimed` with `cancelled = false`). -/
+/-- Replays `ReshardStackTest.RequestBlockStatusProbeTracksLifecycle`:
+`.unknown` → `.registered` → `.cancelled`, while `.claimed` refuses `cancelIfUnclaimed`. -/
 theorem trace_request_block_status_probe_lifecycle :
     RegGen.init.status = .unknown ∧
     (RegGen.sys.run [.register 0 true]).map RegGen.status = some .registered ∧
@@ -900,18 +727,10 @@ theorem trace_request_block_status_probe_lifecycle :
       (fun s => (s.status, s.cancelled)) = some (.claimed, false) := by
   decide
 
-/-- Replay of `ReshardStackTest.PipelinedDestinationStagesShareOneRequestClaim`,
+/-- Replays `ReshardStackTest.PipelinedDestinationStagesShareOneRequestClaim`,
 `ReshardStackTest.AbandonedStageLeavesTheSiblingClaimInPlace`, and
-`ReshardStackTest.AbandoningTheLastStageFreesTheClaim`
-(`tpu_sync/kv_cache/reshard/reshard_service_test.cc`):
-1. Stage 0 (`100`) and Stage 1 (`101`) share one request claim on `[0, 1]`; when
-   Stage 1 abandons its claim (`abandonClaim 101`), Stage 0's claim remains in
-   place (`status = .claimed`, `cancelIfUnclaimed` refused with
-   `cancelled = false`), and Stage 1 can rejoin (`lookupAndClaim 101 [0, 1]`).
-2. When both Stage 0 (`100`) and Stage 1 (`101`) abandon their claims, the last
-   stage leaving frees the claim (`status = .registered`), allowing
-   `cancelIfUnclaimed` to succeed (`status = .cancelled`) and blocking a late
-   Stage 0 retry. -/
+`ReshardStackTest.AbandoningTheLastStageFreesTheClaim`: sibling claims survive single-stage
+abandonment, whereas the last stage leaving frees the claim for `cancelIfUnclaimed`. -/
 theorem trace_pipelined_stages_claim_and_abandon :
     ((RegGen.sys.run
       [ .register 0 true, .register 1 true
@@ -931,10 +750,8 @@ theorem trace_pipelined_stages_claim_and_abandon :
       some (.registered, some (.cancelled, none))) := by
   decide
 
-/-- Mutant 1: If `Complete` retired on the *first* unit vote instead of checking
-`all_voted` across `claimed_units_` (`RequestBlockRegistry::Complete`
-`if (has_expected)`), `unit 0` finishing its push would prematurely retire
-`unit 1`'s registered producer blocks while `unit 1` is still transferring. -/
+/-- Mutant: retiring on the first `Complete` vote without checking `all_voted`
+erases peer producer blocks while another unit is still transferring. -/
 def stepCompletePremature (s : RegGen) (unit : Nat) : RegGen :=
   let _ := unit
   s.retireLocked
@@ -948,11 +765,8 @@ theorem mutant_premature_complete_retires_while_peer_active :
       some (some false, true, []) := by
   decide
 
-/-- Mutant 2: If `AbandonClaim` erased `claimed_` unconditionally without
-checking `claimed_owners_.empty()` (`RequestBlockRegistry::AbandonClaim`
-`if (owner_it->second.empty())`), one pipelined stage abandoning its claim would
-strip the claim out from under a concurrent stage `owner = 102`, allowing
-`CancelIfUnclaimed` to cancel the blocks mid-transfer. -/
+/-- Mutant: `AbandonClaim` clearing `claimed_` without checking `claimed_owners_.empty()`
+exposes a concurrent sibling owner's blocks to `CancelIfUnclaimed`. -/
 def stepAbandonUnconditional (s : RegGen) (owner : Nat) : RegGen :=
   { s with
     claimedUnits := none
@@ -967,16 +781,8 @@ theorem mutant_unconditional_abandon_exposes_sibling_owner_to_cancel :
       some true := by
   decide
 
-/-- **Multi-owner completion voting (`RequestBlockRegistry::Completions` and `claimed_owners_`
-in `request_block_registry.h`, `RequestBlockRegistry::Complete` in
-`request_block_registry.cc`)**:
-Although `claimed_owners_` tracks multiple pipelined `claim_owner` pointers for a
-shared source snapshot, `completed_units_[(req_id, uuid)].units` is keyed only
-by `(req_id, uuid)` (not `(req_id, uuid, claim_owner)`), and `Complete` calls
-`RetireLocked` as soon as every unit in `claimed_units_` votes once. Thus when
-stage `101` and stage `102` both hold active claims (`claimOwners = [101, 102]`),
-stage `101`'s source units voting `.complete 0` and `.complete 1` immediately
-retires the generation and erases `102`'s claim and source blocks. -/
+/-- Because `completed_units_` is keyed by `(req_id, uuid)` rather than `claim_owner`,
+every unit in `claimed_units_` voting once retires all sibling owners' claims. -/
 theorem trace_single_stage_votes_retire_multi_owner_claim :
     (RegGen.sys.run
       [ .register 0 true
@@ -1044,16 +850,9 @@ theorem purgeExpiredAll_inv (s : RegGen) : Inv s.purgeExpiredAll where
   retiredClean := by intro _; exact ⟨rfl, rfl, rfl⟩
   partialVotes := by intro expected h; cases h
 
-/-- Replay of `ReshardStackTest.TtlPurgesExpiredRegistrations` and the TTL
-tombstone lapse in `ReshardStackTest.RequestBlockStatusProbeTracksLifecycle`
-(`tpu_sync/kv_cache/reshard/reshard_service_test.cc`):
-1. `ReshardStackTest.TtlPurgesExpiredRegistrations`: unit `0` registers, `now_`
-   advances past the 600 s TTL (`purgeExpiredAll`), and a subsequent
-   `lookupAndClaim 101 [0]` fails (`none`, `"Missing producer block registration"`).
-2. `ReshardStackTest.RequestBlockStatusProbeTracksLifecycle`: after
-   `cancelIfUnclaimed` records a `.cancelled` tombstone, advancing `now_` past
-   the TTL (`purgeExpiredAll`) purges the tombstone so `status` reads as
-   `.unknown`. -/
+/-- Replays `ReshardStackTest.TtlPurgesExpiredRegistrations` and the TTL
+tombstone lapse in `ReshardStackTest.RequestBlockStatusProbeTracksLifecycle`:
+`purgeExpiredAll` clears expired unclaimed registrations and `.cancelled` tombstones. -/
 theorem trace_ttl_purges_expired_registrations_and_tombstones :
     ((RegGen.sys.run [.register 0 true]).map
       (fun s =>
@@ -1065,29 +864,9 @@ theorem trace_ttl_purges_expired_registrations_and_tombstones :
       some (.cancelled, .unknown)) := by
   decide
 
-/-- Replay of
-`ReshardStackTest.ClaimRefreshesRegistrationTtlForSiblingStageAndCompletion` and
-`ReshardStackTest.FailedClaimDoesNotRefreshPartialRegistrationTtl`
-(`tpu_sync/kv_cache/reshard/reshard_service_test.cc`):
-1. `ClaimRefreshesRegistrationTtlForSiblingStageAndCompletion`: units `0` and
-   `1` register at `t_0 = 0`, and stage `100` claims `[0, 1]` at `t_1 = 400 s`
-   (`for (const auto& row : claimed_rows)` refreshes both rows'
-   `registration.expires_at` to `t_1 + ttl_s_ = 1000 s` alongside
-   `claimed_[lifecycle_key]`). At `t = 700 s` (past `t_0 + ttl_s_` and within
-   `t_1 + ttl_s_`), no row has expired: `status` is `.claimed`,
-   `cancelIfUnclaimed` leaves it `.claimed`, sibling stage `101` joins the
-   claim, unit `1`'s row is still registered (`lookupUnit 1 = some true`), and
-   completion votes from `0` and `1` retire the generation
-   (`status = .unknown`). The test observes the live row by registering unit
-   `1` under another `uuid`, which `RequestBlockRegistry::Register` refuses
-   with `"Conflicting request block registration"` (`current.uuid != uuid`);
-   a second `uuid` is outside this one-generation model, so the row's presence
-   is what the replay checks.
-2. `FailedClaimDoesNotRefreshPartialRegistrationTtl`: unit `0` registers at
-   `t_0 = 0`, a planning attempt for `[0, 1]` at `t_1 = 400 s` fails before the
-   claim linearization point (`none`, missing unit `1`) without refreshing unit
-   `0`'s TTL, and at `t = 601 s` unit `0` expires on its original TTL
-   (`purgeExpiredAll`, `status = .unknown`). -/
+/-- Replays `ReshardStackTest.ClaimRefreshesRegistrationTtlForSiblingStageAndCompletion`
+and `ReshardStackTest.FailedClaimDoesNotRefreshPartialRegistrationTtl`: a valid claim
+refreshes row TTLs for sibling stages and votes, whereas a failed claim leaves TTLs unrefreshed. -/
 theorem trace_claim_refreshes_registration_ttl_while_failed_claim_does_not :
     (let pre := [.register 0 true, .register 1 true, .lookupAndClaim 100 [0, 1],
                  .cancelIfUnclaimed, .lookupAndClaim 101 [0, 1]]
@@ -1103,21 +882,8 @@ theorem trace_claim_refreshes_registration_ttl_while_failed_claim_does_not :
       some (true, .unknown)) := by
   decide
 
-/-- **Mutant — unrefreshed registration TTL on claim
-(`RequestBlockRegistry::PurgeExpiredRequestBlocksLocked`,
-`RequestBlockRegistry::Register` `registration.expires_at = now + ttl_s_;`, and
-`RequestBlockRegistry::LookupAndClaim` `for (const auto& row : claimed_rows)` in
-`request_block_registry.cc`)**:
-If `LookupAndClaim` at `t_1 > t_0` set `claimed_[(req_id, uuid)] = t_1 + ttl_s_`
-**without** refreshing `registration.expires_at = now + ttl_s_` on the claimed
-`request_blocks_` rows, then in the window `[t_0 + ttl_s_, t_1 + ttl_s_)`
-`PurgeExpiredRequestBlocksLocked` would erase `request_blocks_[(req_id, unit)]`
-while `claimed_` remained active (`s_split = s.purgeExpiredRequestBlocks`):
-1. `s_split.status` still reports `.claimed` (`claimedUnits = some [0]`), but
-   `s_split.registeredUnits = []` (violating `ClaimOwnersConsistent`), and
-2. A second pipelined stage calling `lookupAndClaim 102 [0]` in that window fails
-   (`none`) with `"Missing producer block registration"`
-   (`RequestBlockRegistry::LookupAndClaim` `for (const RaidenId& unit : units)`). -/
+/-- Mutant: omitting `LookupAndClaim`'s row TTL refresh lets `purgeExpiredRequestBlocks`
+erase `request_blocks_` while `claimed_` stays active, breaking sibling claims and `ClaimOwnersConsistent`. -/
 theorem mutant_split_ttl_purges_request_blocks_while_claim_active :
     ((RegGen.sys.run [.register 0 true, .lookupAndClaim 101 [0]]).map
       (fun s =>

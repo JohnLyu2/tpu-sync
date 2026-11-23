@@ -35,46 +35,41 @@ The two classes settle the same way but decide their status differently:
   **first `Finish` wins** — once draining or done, later calls are ignored,
   whatever their status.
 
-`endOpLocked` transcribes `TransferReceiveSession::EndRecvOpLocked`, whose
-underflow branch is a no-op. The sender's `TransferSendSession::EndSendOpLocked`
-decrements unconditionally (its caller `TransferSendSession::EndOp` may first
-drop `mu_` to close idle data connections via `ReleaseDataConnectionsAfterSend`
-when the policy is `per_transfer` and this is the last op of a draining send,
-`const bool release_due =` .. `ReleaseDataConnectionsAfterSend`; nothing in that
-window can change `in_flight_`, `draining_` or `done_`, so the atomic
-`endOpLocked` is exact); the send model records an underflow instead of
-reusing the no-op so that its absence can be proved. `beginOp` transcribes
-`TransferReceiveSession::TryBeginOp` (and the same `done_ || draining_`
-refusal before `++in_flight_` in `TransferReceiveSession::AcquireStagingSlot`,
-the op held while a push waits for a bounded host layer buffer) and the
-sender's `if (draining_) return; ++in_flight_` pattern in
-`TransferSendSession::StartPush` (its D2H loop; the `if (draining_ || done_)`
-entry checks of both its paths, staged and host-source, take no op) and
-`TransferSendSession::SendNextLayer`, which refuses on `draining_` alone; the
-two agree under `Consistent`. (The sender's
-own `TransferSendSession::TryBeginOp` is `return false`: a send session admits
-no incoming push.)
+The remaining lifecycle operations map as follows:
 
-Both `FinishLocked`s also mirror the start of draining outside `mu_` for the
-bounded-staging wait: `cancelled_.store(true, std::memory_order_relaxed)` and
-`staging_layer_manager_.Shutdown()` wake a thread blocked in
-`StagingLayerManager::Acquire`. Neither is read by any settle decision, so
-`Lifecycle` does not carry them.
+* `endOpLocked` transcribes `TransferReceiveSession::EndRecvOpLocked`, whose
+  underflow branch is a no-op. `TransferSendSession::EndSendOpLocked` decrements
+  unconditionally; its caller `TransferSendSession::EndOp` may first drop `mu_`
+  under `per_transfer` to close idle data connections via
+  `ReleaseDataConnectionsAfterSend` (`const bool release_due =` ..
+  `ReleaseDataConnectionsAfterSend`). Because nothing in that window can change
+  `in_flight_`, `draining_`, or `done_`, atomic `endOpLocked` is exact; the send
+  model records underflow explicitly so its absence can be proved.
+* `beginOp` transcribes `TransferReceiveSession::TryBeginOp` (and the same
+  `done_ || draining_` check before `++in_flight_` in
+  `TransferReceiveSession::AcquireStagingSlot`, held while a push waits for a
+  bounded host layer buffer). On the sender, `TransferSendSession::StartPush`
+  (its D2H loop; the `if (draining_ || done_)` entry checks take no op) and
+  `TransferSendSession::SendNextLayer` refuse on `draining_` alone, which agrees
+  with `beginOp` under `Consistent`. `TransferSendSession::TryBeginOp` always
+  returns `false` (a send admits no incoming push).
+* Outside `mu_`, both `FinishLocked`s mirror the start of draining via
+  `cancelled_.store(true, std::memory_order_relaxed)` and
+  `staging_layer_manager_.Shutdown()` to wake threads blocked in
+  `StagingLayerManager::Acquire`. Neither feeds back into settle decisions, so
+  `Lifecycle` omits them.
 
-A send offered by `NotifyForRead` acquires its staging inside `StartPush`
-(`AcquireStagingWithRetry`) rather than at creation; a plan-registered send
-(`TransferSendSession::CreateFromActivePlan`) acquires it at creation
-(non-blocking) when the allocator has dynamic host staging, the plan has no
-pool groups, and its push schedules name at least one source block
-(`!device_blocks.empty()`), and acquires none otherwise (a host-source send,
-`source_ == BlockLocation::kHost`,
-also acquires none; on the
-receiver, `RegisterRecv`, fixed-slot `InitFromActivePlan`, and
-caller-supplied `local_host_block_ids` in `AllocateStagingForLoad` — which is
-also how a host-destination receive names its blocks — leave
-`staging_` empty at creation). Both models start `Lifecycle` with
-`hasStaging = true` and read the flag as "not yet released": the slot is
-actually held iff the flag is set and the acquisition happened.
+Staging ownership (`hasStaging`) starts `true` in both models and means "not yet
+released" (a slot is actually held iff the flag is set and acquisition ran):
+
+* **Send:** `NotifyForRead` acquires staging inside `StartPush`
+  (`AcquireStagingWithRetry`), not at creation. `TransferSendSession::CreateFromActivePlan`
+  acquires non-blockingly at creation only for dynamic host staging on a
+  non-pool plan with `!device_blocks.empty()`. A host-source send
+  (`source_ == BlockLocation::kHost`) acquires no staging.
+* **Receive:** `RegisterRecv`, fixed-slot `InitFromActivePlan`, and
+  caller-supplied `local_host_block_ids` in `AllocateStagingForLoad` (including
+  host-destination receives) leave `staging_` empty at creation.
 
 `Consistent` is the invariant of the protocol on its own: a settled session has
 nothing in flight and no staging, and a draining session settles as soon as its

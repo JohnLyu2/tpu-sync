@@ -5,44 +5,56 @@ import TpuSyncVerify.Transfer.PrefillDecode.UuidTable.Traces
 /-!
 # UUID registration table and drain-before-reuse discipline
 
-Models `KVCacheManagerWithTransfer`'s UUID-keyed session map `sessions_`
-(`flat_hash_map<uint64_t, SessionEntry>`, each entry a
-`SessionEntry {session, req_id, role}` holding the decode consumer's receive
-sessions and the prefill producer's send offers alike — the request id a
-session is reported under lives in the entry, not in the session) and
-its terminal report sets (`done_sending_`, `done_recving_`, `failed_recving_`)
-across duplicate announcements, conflicting UUIDs, and session retries
-(`KVCacheManagerWithTransfer::NotifyForRead`,
-`KVCacheManagerWithTransfer::StartRead(remote_endpoint)`,
-`KVCacheManagerWithTransfer::RegisterRecv` / `EmplaceRecvSessionLocked`,
-`KVCacheManagerWithTransfer::RetireSettledSessionLocked`,
-`KVCacheManagerWithTransfer::CompleteReadWithDetails`,
-`KVCacheManagerWithTransfer::CompleteReadRaw` in
-`tpu_sync/kv_cache/kv_cache_manager_with_transfer.cc`,
-`SendLifecycleTest.DuplicateRegistrationCannotReplaceLiveOffer`,
-`RecvDrainTest.DuplicateUuidIsRejectedUntilExpiredReceiveDrains`,
-`RecvLifecycleTest.RegisterRecvFinishesAReadyIncumbentBeforeReplacingIt` and
-`RecvLifecycleTest.RedeliveredStartReadLeavesAReadyReceiveToCompleteRead` in
-`tpu_sync/kv_cache/kv_cache_manager_with_transfer_send_drain_test.cc`, and
-`ControlHandshakeTest.DuplicateReceiveDoesNotReplaceOrLeakFirstRead` and
-`ControlHandshakeTest.RepeatedReceiveAnnouncementIsIdempotent` in
-`tpu_sync/kv_cache/kv_cache_manager_with_transfer_control_test.cc`).
+Models `KVCacheManagerWithTransfer::sessions_` (`SessionEntry{session, req_id, role}`
+keyed by `uuid`) and its terminal sets (`done_sending_`, `done_recving_`,
+`failed_recving_`) across duplicate announcements, conflicting UUIDs, inline
+retirement, and poll sweeps. `recvTable` and `sendTable` partition the single
+`sessions_` map by session type (`violatesExclusive`).
 
-The model keeps the one map as two tables indexed by uuid, `recvTable` and
-`sendTable`, so that each entry carries its own session model (`Recv`, `Send`)
-next to its `reqId` (`SessionEntry::req_id`); every event that seats an entry
-first consults the other table, so no uuid is ever held in both
-(`violatesExclusive`, bounded), and the pair reads as `sessions_`.
+File aliases: `mgr.{h,cc}` = `tpu_sync/kv_cache/kv_cache_manager_with_transfer.{h,cc}`,
+`recv.h` = `tpu_sync/kv_cache/transfer_receive_session.h`,
+`send.h` = `tpu_sync/kv_cache/transfer_send_session.h`,
+`reshard_{send,receive}.cc` = `tpu_sync/kv_cache/reshard_{send,receive}_session.cc`,
+`send_drain_test.cc` = `tpu_sync/kv_cache/kv_cache_manager_with_transfer_send_drain_test.cc`,
+`control_test.cc` = `tpu_sync/kv_cache/kv_cache_manager_with_transfer_control_test.cc`.
 
-Abbreviations: `mgr.h` / `mgr.cc` =
-`tpu_sync/kv_cache/kv_cache_manager_with_transfer.{h,cc}`, `recv.h` / `recv.cc` =
-`tpu_sync/kv_cache/transfer_receive_session.{h,cc}`, `send.h` =
-`tpu_sync/kv_cache/transfer_send_session.h`, `reshard_send.cc` /
-`reshard_recv.cc` = `tpu_sync/kv_cache/reshard_{send,receive}_session.cc`,
-`send_drain_test.cc` =
-`tpu_sync/kv_cache/kv_cache_manager_with_transfer_send_drain_test.cc`,
-`control_test.cc` =
-`tpu_sync/kv_cache/kv_cache_manager_with_transfer_control_test.cc`.
+## State
+
+| Field | C++ | Role |
+|---|---|---|
+| `recvTable` | `TransferReceiveSession` entries in `sessions_` | `Option RecvEntry` (`reqId`, `gen`, `recv : Recv`) per `uuid` |
+| `sendTable` | `TransferSendSession` entries in `sessions_` | `Option SendEntry` (`reqId`, `gen`, `send : Send`) per `uuid` |
+| `freeSlots` | `StagingBlockAllocator` free slots | conserved against `activeStaging recvTable` |
+| `doneSending`, `doneRecving`, `failedRecving` | `done_sending_`, `done_recving_`, `failed_recving_` | terminal `req_id` sets reported by `CompleteReadWithDetails` |
+| `nextGen` | ghost | monotonic generation counter distinguishing replaced sessions |
+
+## Events
+
+| Event | C++ |
+|---|---|
+| `startRead reqId uuid` | `StartRead(remote_endpoint)`: retires `Done()` incumbent inline; idempotent no-op if live receive has same `req_id`, else records `AlreadyExists` in `failed_recving_` |
+| `registerRecv reqId uuid` | `RegisterRecv` / `EmplaceRecvSessionLocked`: finishes ready non-draining receive (`pollReady`), retires if `Done()`, else rejects (`RegisterActivePlan` skips finishing unsettled `plan()` incumbents) |
+| `notifyForRead reqId uuid` | `NotifyForRead`: `sessions_.try_emplace` rejects any live or unretired `uuid` without retiring |
+| `sweepRecv uuid` / `sweepSend uuid` | `CompleteReadWithDetails` / `CompleteReadRaw`: `RetireSettledSessionLocked` publishes and erases `Done()` entries under `SessionEntry::req_id` |
+| `recvStep uuid e` / `sendStep uuid e` | per-session `Recv.Ev` / `Send.Ev` transitions (including sweep `pollReady` and `deadline() <= now` `cancel`) |
+
+## Lock scopes
+
+| Event | Scopes | Gap note |
+|---|---|---|
+| `startRead`, `registerRecv`, `notifyForRead`, `sweep*` | `KVCacheManagerWithTransfer::mu_` nesting session `mu_` and `StagingBlockAllocator::mu_` | `Done()` is monotone; candidates rejected by `EmplaceRecvSessionLocked` release staging in `~TransferReceiveSession` before unlock |
+| `recvStep`, `sendStep` | session `mu_` scopes (`Receive.lean`, `Send.lean`) | see `Receive.lean` and `Send.lean` §Lock scopes |
+
+## Properties
+
+* **Slot conservation & session safety (`reachable_inv`, `reachable_recv_safe`, `reachable_send_safe`):**
+  `freeSlots + activeStaging recvTable = cfg.numSlots` and `Recv.Safe` / `Send.Safe`
+  hold on every reachable state.
+* **Drain-before-reuse (`active_recv_preserved`, `active_send_preserved`):** an
+  unsettled receive with `0 < inFlight` or `¬isReadyToComplete` (and any unsettled
+  send offer) cannot be erased or have its `(reqId, gen)` replaced by any step;
+  only a ready receive with `inFlight = 0` settles and is replaced in one
+  `registerRecv` call (`trace_register_recv_replaces_ready_incumbent`).
 
 ## Source map
 
@@ -52,28 +64,19 @@ Generated by `tools/resolve_anchors.py`.
 | File | Symbol / anchor | Lines |
 |---|---|---|
 | `mgr.h` | `KVCacheManagerWithTransfer` (`struct SessionEntry {` .. `SessionRole role;`) | `:304-307` |
+| `mgr.cc` | `KVCacheManagerWithTransfer::InitializeBaseHooks` | `:305-309` |
+| `mgr.cc` | `KVCacheManagerWithTransfer::GetSession` | `:311-318` |
+| `mgr.cc` | `KVCacheManagerWithTransfer::~KVCacheManagerWithTransfer` (`for (const auto& [uuid, entry] : sessions_)` .. `session->AwaitForDone().IgnoreError();`) | `:399-414` |
 | `mgr.cc` | `KVCacheManagerWithTransfer::RetireSettledSessionLocked` | `:471-530` |
 | `mgr.cc` | `KVCacheManagerWithTransfer::NotifyForRead` | `:532-603` |
-| `mgr.cc` | `KVCacheManagerWithTransfer::NotifyForRead` (`if (!sessions_` .. `.second) {`) | `:578-581` |
 | `mgr.cc` | `KVCacheManagerWithTransfer::EmplaceRecvSessionLocked` | `:605-626` |
 | `mgr.cc` | `KVCacheManagerWithTransfer::RegisterActivePlan` | `:628-707` |
-| `mgr.cc` | `KVCacheManagerWithTransfer::RegisterActivePlan` (`if ((existing != sessions_.end() &&` .. `pending_pool_reshard_recvs_.contains(uuid)) {`) | `:637-639` |
 | `mgr.cc` | `KVCacheManagerWithTransfer::RegisterRecv` | `:709-731` |
-| `mgr.cc` | `KVCacheManagerWithTransfer::UnregisterActivePlan` (`// The plan's registrant, not the CompleteReadWithDetails sweep, owns` .. `// reports it as a transfer.`) | `:845-847` |
+| `mgr.cc` | `KVCacheManagerWithTransfer::UnregisterActivePlan` | `:828-874` |
 | `mgr.cc` | `KVCacheManagerWithTransfer::StartRead(remote_endpoint)` | `:942-1074` |
-| `mgr.cc` | `KVCacheManagerWithTransfer::StartRead(remote_endpoint)` (`auto incumbent = sessions_.find(uuid);` .. `<< ", uuid=" << uuid << ": " << inserted.message();`) | `:1002-1042` |
-| `mgr.cc` | `KVCacheManagerWithTransfer::CompleteReadWithDetails` (`for (auto it = sessions_.begin();` .. `retired_uuids.push_back(uuid);`) | `:1084-1107` |
+| `mgr.cc` | `KVCacheManagerWithTransfer::CompleteReadWithDetails` | `:1076-1139` |
 | `mgr.cc` | `KVCacheManagerWithTransfer::CompleteReadRaw` | `:1142-1147` |
-| `recv.h` | `TransferReceiveSession::~TransferReceiveSession` | `:97` |
-| `recv.h` | `TransferReceiveSession::Done` | `:104-107` |
-| `recv.h` | `TransferReceiveSession::GetStatus` | `:111-114` |
-| `recv.h` | `TransferReceiveSession::IsDraining` | `:121-124` |
 | `recv.h` | `TransferReceiveSession::plan` | `:126-131` |
-| `recv.h` | `TransferReceiveSession::tracks_completion` | `:168-171` |
-| `recv.cc` | `TransferReceiveSession::ReleaseStaging` | `:385-388` |
-| `recv.cc` | `TransferReceiveSession::IsReadyToComplete` | `:481-487` |
-| `send.h` | `TransferSendSession::Done` | `:87-90` |
-| `send.h` | `TransferSendSession::GetStatus` | `:106-109` |
 | `send.h` | `TransferSendSession::plan` | `:122-127` |
 | `reshard_send.cc` | `ReshardSendSession::plan` | `:150-155` |
 | `reshard_recv.cc` | `ReshardReceiveSession::plan` | `:148-153` |
@@ -85,118 +88,4 @@ Generated by `tools/resolve_anchors.py`.
 | `control_test.cc` | `ControlHandshakeTest.DuplicateReceiveDoesNotReplaceOrLeakFirstRead` | `:742-776` |
 | `control_test.cc` | `ControlHandshakeTest.RepeatedReceiveAnnouncementIsIdempotent` | `:778-814` |
 <!-- source-map:end -->
-
-## Protocol rules encoded
-
-1. **Consumer `StartRead(req_id, uuid, ...)` (`KVCacheManagerWithTransfer::StartRead(remote_endpoint)`):**
-   - `auto incumbent = sessions_.find(uuid)`; if there is one,
-     `RetireSettledSessionLocked(incumbent)` retires it when it is `Done()` and
-     otherwise returns false, whatever kind of session it is:
-     - a **receive with the same `req_id`** (the entry's `incumbent_req_id == req_id`):
-       idempotent re-announcement — returns without allocating staging,
-       replacing the incumbent, finishing it, or recording a failure
-       (`ControlHandshakeTest.RepeatedReceiveAnnouncementIsIdempotent`,
-       `RecvLifecycleTest.RedeliveredStartReadLeavesAReadyReceiveToCompleteRead`);
-     - a **receive with a different `req_id`**, or a **send offer**
-       (`recv_incumbent == nullptr`): rejects the duplicate — leaves the
-       incumbent untouched, allocates no staging slot, and records the new
-       `req_id` in `failed_recving_` with an `AlreadyExistsError`
-       (`ControlHandshakeTest.DuplicateReceiveDoesNotReplaceOrLeakFirstRead`).
-   - A settled incumbent (`Done()`) is retired inline — a receive into
-     `done_recving_` / `failed_recving_` (if it `tracks_completion()`), a send
-     offer into `done_sending_` / `failed_recving_` — and erased before the new
-     session is created and seated by `EmplaceRecvSessionLocked`.
-
-2. **Consumer `RegisterRecv` → `EmplaceRecvSessionLocked(uuid, req_id, session)`
-   (`KVCacheManagerWithTransfer::RegisterRecv`,
-   `KVCacheManagerWithTransfer::EmplaceRecvSessionLocked`):**
-   - If `sessions_[uuid]` holds a receive that is `!IsDraining()` and
-     `IsReadyToComplete()`, it is finished first (`recv->Finish()`, the
-     model's `Recv.pollReady`); then `RetireSettledSessionLocked` retires the
-     entry if it is `Done()` — a receive or a settled send offer alike. A
-     ready incumbent with nothing in flight is settled by that finish and
-     replaced in the same call
-     (`RecvLifecycleTest.RegisterRecvFinishesAReadyIncumbentBeforeReplacingIt`).
-   - `try_emplace` of `SessionEntry{session, req_id, SessionRole::kTransfer}`
-     then fails with `AlreadyExistsError` on any entry still present: a receive that is draining with work in flight (including one the
-     finish just started draining), or a live send offer. The rejected
-     candidate is dropped by its creator and its staging goes with it
-     (`TransferReceiveSession::~TransferReceiveSession` → `ReleaseStaging()`),
-     keeping the incumbent authoritative until its in-flight operations finish
-     (`RecvDrainTest.DuplicateUuidIsRejectedUntilExpiredReceiveDrains`).
-   - `RegisterActivePlan` seats its receive through the same
-     `EmplaceRecvSessionLocked`. Because every `TransferSession::plan()`
-     implementation (`TransferReceiveSession::plan`, `TransferSendSession::plan`,
-     `ReshardSendSession::plan`, `ReshardReceiveSession::plan`) returns
-     `absl::nullopt` once `Done()` is `true`, the up-front check
-     `existing->second.session->plan().has_value()` refuses any *unsettled*
-     (`!Done()`) plan-carrying incumbent with `AlreadyExistsError` — including a
-     ready-to-complete plan-carrying receive, without finishing it — whereas a
-     *settled* (`Done()`) plan-carrying incumbent returns `nullopt` from `plan()`
-     and falls through to `RetireSettledSessionLocked` like any other settled
-     session; its `is_sender` arm seats a send session the same way. Neither arm is a
-     separate event here: `registerRecv` is `RegisterRecv` (and the white-box
-     fixture `RecvTestManager::AddRecv`, which writes `sessions_[uuid]`
-     directly, as a `SessionEntry`, with `acquire_staging = true`; the slot `registerRecv` takes
-     models that and `RegisterActivePlan` under dynamic staging — production
-     `RegisterRecv` passes `acquire_staging = false` and takes none).
-
-3. **Producer `NotifyForRead(req_id, uuid, ...)` (`KVCacheManagerWithTransfer::NotifyForRead`):**
-   - `sessions_.try_emplace(uuid, SessionEntry{session, req_id, SessionRole::kTransfer})`
-     rejects any `uuid` the map already holds — a live or settled send offer, or a live or settled receive — as a
-     thrown `std::runtime_error`; `NotifyForRead` retires nothing
-     (`SendLifecycleTest.DuplicateRegistrationCannotReplaceLiveOffer`). The
-     model's `none` is that rejection.
-
-4. **Sweep in `CompleteReadWithDetails()` / `CompleteReadRaw()`
-   (`KVCacheManagerWithTransfer::CompleteReadWithDetails`,
-   `KVCacheManagerWithTransfer::CompleteReadRaw`):**
-   - Every entry of `sessions_` goes through `RetireSettledSessionLocked`:
-     only sessions with `Done()` (`done = true`) are reported, under the
-     entry's `req_id`, into `done_sending_` / `done_recving_` /
-     `failed_recving_` and erased. Before that, the sweep polls a receive that
-     is `!IsDraining()` (`recv->IsReadyToComplete()` → `recv->Finish()`) and
-     fails any session of any kind past its deadline
-     (`session->deadline() <= now`), which are `recvStep` / `sendStep` events
-     here. (A send
-     session registered by `RegisterActivePlan` is instead erased unreported by
-     `UnregisterActivePlan` before it is finished, `sessions_.erase(it);` —
-     outside this model, whose sends are `NotifyForRead` offers.)
-
-## Lock scopes
-
-`sessions_`, `done_sending_`, `done_recving_`, and `failed_recving_` are all
-guarded by `KVCacheManagerWithTransfer::mu_`.
-
-| Event | Scopes | Between them |
-|---|---|---|
-| `startRead`, `registerRecv`, `notifyForRead`, `sweepRecv`, `sweepSend` | 1 outer `KVCacheManagerWithTransfer::mu_` scope (`StartRead(remote_endpoint)`, `EmplaceRecvSessionLocked` inside `RegisterRecv`, `NotifyForRead`, or `CompleteReadWithDetails`), nesting the incumbent or new session's `mu_` (`Done()`, `IsDraining()`, `IsReadyToComplete()`, `Finish()`, `GetStatus()`, `tracks_completion()`, `Details()`, `Create` / `AllocateStagingForLoad` / `InitFromLoadPlan`; the entry's `req_id` is read under manager `mu_` alone) and `StagingBlockAllocator::mu_` | `NotifyForRead` constructs the new `TransferSendSession` before taking manager `mu_` and calls its `Start()` (a no-op for a send) after releasing it; `StartRead` and `RegisterRecv` call the seated receive's `Start()` after releasing manager `mu_` (`Recv.initLoad` already counts the handshake op, see `PeerIsolation.lean`); `Done()` is monotone once true; and any candidate rejected by `EmplaceRecvSessionLocked` releases its staging slot (`~TransferReceiveSession`) before manager `mu_` is unlocked, preserving `freeSlots + activeStaging recvTable = cfg.numSlots` across the outer scope |
-| `recvStep`, `sendStep` | per-session `TransferReceiveSession::mu_` and `TransferSendSession::mu_` scopes (`Receive.lean`, `Send.lean`) | see `Receive.lean` and `Send.lean` §"Lock scopes" |
-
-## Main results
-
-- **Resource conservation & session invariants (`reachable_inv`,
-  `reachable_recv_safe`, `reachable_send_safe`):**
-  `freeSlots + activeStaging recvTable = cfg.numSlots` holds on every reachable
-  state (relying on `Recv.StagingIntegrity`: an entry is only erased or
-  retired inline when `done = true`, at which point `hasStaging = false`; the
-  one finish a registration performs on a ready incumbent returns the slot
-  exactly when it settles it, `freedBy`), and every active entry satisfies
-  `Recv.Safe` / `Send.Safe`.
-- **Drain-before-reuse persistence (`active_recv_preserved`,
-  `active_send_preserved`):**
-  While an incumbent receive at `uuid` has `life.done = false` and either work
-  in flight (`0 < life.inFlight`) or nothing the poll would finish
-  (`¬ isReadyToComplete`), no enabled event (`startRead`, `registerRecv`,
-  `notifyForRead`, `sweepRecv`, `sweepSend`, `recvStep`, `sendStep`) can remove
-  it or change its `(reqId, gen)` — a registration may start it draining
-  (`recv->Finish()` in `EmplaceRecvSessionLocked`) but cannot replace it until
-  its last operation ends. The one incumbent a registration does replace in a
-  single call is a ready receive with nothing in flight, which the finish
-  settles on the spot (`trace_register_recv_replaces_ready_incumbent`, on the
-  zero-layer receive of `ReceivePoll.lean`;
-  `trace_register_recv_finishes_ready_incumbent` shows the window case, where
-  an operation is still in flight and the incumbent stays). While a send offer at `uuid` has `life.done = false`,
-  nothing removes it: `startRead` under its uuid fails into `failedRecving`,
-  `registerRecv` and `notifyForRead` are refused.
 -/

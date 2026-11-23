@@ -63,10 +63,10 @@ table with `File`, `Symbol / anchor` (or `Symbol`), and `Lines` columns:
 
     | File | Symbol / anchor | Lines |
     |---|---|---|
-    | `recv.cc` | `TransferReceiveSession::TryBeginOp` | `:541-552` |
-    | `recv.h` | `TransferReceiveSession` (`std::vector<int64_t> blocks_received_per_shard_` .. `std::vector<raiden::PjRtCopyFuture> h2d_futures_`) | `:328-356` |
-    | `recv.cc` | `TransferReceiveSession::ExecuteLayerH2d` (`future.OnReady`) | `:922-971` |
-    | `send_drain_test.cc` | `RecvDrainTest.ExpiredReceiveKeepsStagingUntilH2dEnds` | `:1011-1038` |
+    | `recv.cc` | `TransferReceiveSession::TryBeginOp` | `:456-467` |
+    | `recv.h` | `TransferReceiveSession` (`std::vector<int64_t> blocks_received_per_shard_` .. `std::vector<raiden::PjRtCopyFuture> h2d_futures_`) | `:329-357` |
+    | `recv.cc` | `TransferReceiveSession::ExecuteLayerH2d` (`future.OnReady`) | `:839-888` |
+    | `send_drain_test.cc` | `RecvDrainTest.ExpiredReceiveKeepsStagingUntilH2dEnds` | `:1012-1039` |
 
 Supported anchor forms in the Symbol column:
   1. `` `Class::Method` `` / `` `Class::Method(param_substr)` `` / `` `Func` ``:

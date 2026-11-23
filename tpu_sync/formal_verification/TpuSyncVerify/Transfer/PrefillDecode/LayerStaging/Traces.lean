@@ -1,14 +1,10 @@
 import TpuSyncVerify.Transfer.PrefillDecode.LayerStaging.Invariant
 import TpuSyncVerify.Common.ModelCheck
 
-/-! # `LayerStaging`: concrete replay traces, bounded search, and mutants
+/-! # `LayerStaging`: replay traces, bounded search, and mutants
 
-Part of `TpuSyncVerify.Transfer.PrefillDecode.LayerStaging`. Replays the four
-bounded-staging GTests in `kv_cache_manager_with_transfer_send_drain_test.cc`
-at reduced size (§"Paired GTest replay traces" says which events of each
-trace the test drives and which the model adds), together with lock-gap
-interleavings, zero-slot rejection, unregistered handshake flows, and three
-guard/cleanup mutants. -/
+Part of `TpuSyncVerify.Transfer.PrefillDecode.LayerStaging`: reduced-scale replays
+of the four bounded-staging GTests, lock-gap/zero-slot traces, and three mutants. -/
 
 namespace TpuSyncVerify.Transfer.PrefillDecode.LayerStaging
 
@@ -51,50 +47,15 @@ def recvFinishH2d (l : Nat) : List Ev := [.h2dReady l, .h2dDone l true]
 
 /-! ## Paired GTest replay traces (`send_drain_test.cc`)
 
-**Size.** All four tests build their manager with `num_staging_layers = 4`
-(`kNumStagingLayers`) so that `base->num_host_layers() == 4`, on a 64-layer
-cache (`StagingLayerManagerCyclesHostLayerBuffers`) or a 16-layer cache
-(`BoundedLayerStagingFailureModesSettleAndReleaseStagingBlock`). The traces
-keep the shape and shrink the numbers: 2 host layer buffers per side, and 4
-layers (`sys 4 2 2`) for the cycling tests or 3 layers (`sys 3 2 2`) for the
-failure subcases. The tests' "layers 0..3 lease the four buffers, layer 4
-waits" is "layers 0, 1 lease the two buffers, layer 2 waits" here, and a
-cycling test's remaining 59 layers are one more layer.
+Replays the 64- or 16-layer over 4-slot tests as 4 or 3 layers over 2 slots (`sys 4 2 2`,
+`sys 3 2 2`). Producer tests (`SendLifecycleTest.*`) drive every step except
+`beginPull` (`TestManager::ServePull` calls `StartPush` directly, `sendTestDrives`);
+consumer tests (`RecvLifecycleTest.*`) call `GetBlockChunks` and `OnLayerReceived`
+directly without a producer or transport, so `recvTestDrives` marks the added
+producer/pull/stream/land/block-report steps as framing. -/
 
-**Producer tests (`SendLifecycleTest.*`).** The test drives every event of its
-trace except the pull claim `beginPull`: `TestManager::ServePull` calls
-`session->StartPush` directly without calling `ValidateAndBeginPull` (so
-`beginPull` is framing added for the model's guard, as in `PrefillDecode/Send/Traces.lean`).
-Otherwise the test drives `NotifyForRead` (`sendStart`), the
-`StartPush` loop on the pull thread (`sendAcquire*`, `sendD2hBegin`,
-`sendD2hIssue`), `FinishCopy` (`d2hReady`, `sendD2hEnd`, `sendWake`, and on
-success the push task `sendH2hIssue`, `sendNext`), `FinishH2h` (`h2hDone`),
-`CancelSend` (`sendCancel`) and `CompleteReadRaw` (`sendPublish`). The fixture's
-copies and pushes are promises the test resolves; no bytes move, so the
-`.kv l` cell contents the trace theorems state are the model's, not asserted
-by the test.
-
-**Consumer tests (`RecvLifecycleTest.*`).** These tests bypass the transport.
-The session is installed by `RecvTestManager::AddRecv` (no pull handshake, no
-producer), and a layer is "received" by `RecvTestManager::ReceiveLayer`, which
-calls `GetBlockChunks` (→ `AcquireStagingSlot`: `recvAcquireBegin`,
-`recvAcquireWait`, `recvAcquireFinish`) and then `OnLayerReceived`
-(→ `ExecuteLayerH2d`: `h2dBegin`, `h2dIssue`); `FinishCopy` completes a copy
-(`h2dReady`, `h2dDone`) and `CompleteReadRaw` is `recvPublish`. Only failure
-subcase 2 takes a push lease (`TryBeginOp` / `EndOp`: `recvPushBegin`,
-`recvPushEnd`) and calls `FailRecv` (`recvCancel`). Everything else in a
-consumer trace is framing the model's guards need and the test does not
-perform: the whole producer run in front (`traceSendCyclesEvs`,
-`streamProducer 3`, or `beginPull`), `recvPullReply true`, the
-`recvPushBegin` .. `recvPushEnd` stream lease around each layer in
-`recvIssueH2d`, the payload `land l`, and the block report `recvNetAccount`
-(no `OnBlockShardsReceived` is called). `recvTestDrives` is that split, and
-`LayerStaging/Coverage.lean` credits a consumer test only with the branches
-of the events it drives. -/
-
-/-- Which events of a consumer (`RecvLifecycleTest.*`) trace the GTest drives;
-the rest is framing added to satisfy the model's guards. `pushLease` is true
-for the one subcase that calls `TryBeginOp` / `EndOp` itself. -/
+/-- Events of a `RecvLifecycleTest.*` trace driven by the GTest itself (`pushLease`
+is `true` only when the test calls `TryBeginOp` / `EndOp` directly). -/
 def recvTestDrives (pushLease : Bool) : Ev → Bool
   | .recvAcquireBegin _ | .recvAcquireWait _ _ | .recvAcquireFinish _ | .h2dDone _ _ => true
   | .pipe (.h2dBegin _) | .pipe (.h2dIssue _ _) | .pipe (.h2dReady _) => true
@@ -102,9 +63,7 @@ def recvTestDrives (pushLease : Bool) : Ev → Bool
   | .pipe (.recv .pushBegin) | .pipe (.recv .pushEnd) => pushLease
   | _ => false
 
-/-- A producer (`SendLifecycleTest.*`) test drives every event of its trace except
-the pull claim `beginPull`, which `TestManager::ServePull` skips by calling
-`session->StartPush` directly. -/
+/-- Events of a `SendLifecycleTest.*` trace driven by the GTest (all except `beginPull`). -/
 def sendTestDrives : Ev → Bool
   | .pipe (.send .beginPull) => false
   | _ => true
@@ -130,10 +89,8 @@ theorem trace_send_cycles_host_layer_buffers :
       (s.sendMgr.numFree, s.pipe.send.life.hasStaging, s.pipe.send.published, s.wireB)) =
       some (2, false, some true, [.kv 0, .kv 1, .kv 2, .kv 3]) := by decide
 
-/-- `RecvLifecycleTest.StagingLayerManagerCyclesHostLayerBuffers` (`sys 4 2 2`).
-The producer run `traceSendCyclesEvs`, `recvPullReply true`, and the
-`recvPushBegin` / `land` / `recvNetAccount` / `recvPushEnd` steps are framing
-(`recvTestDrives false`). -/
+/-- `RecvLifecycleTest.StagingLayerManagerCyclesHostLayerBuffers` (`sys 4 2 2`,
+with `recvTestDrives false` framing): cycles 4 layers across 2 consumer host slots. -/
 def traceRecvCyclesEvs : List Ev :=
   traceSendCyclesEvs ++ [.recvPullReply true] ++ recvAcquireOk 0 ++ recvIssueH2d 0 ++
   recvIssueH2d 1 ++ [.recvPushBegin, .recvAcquireBegin 2] ++ recvFinishH2d 1 ++
@@ -155,8 +112,8 @@ theorem trace_recv_cycles_host_layer_buffers :
       (s.recvMgr.numFree, s.pipe.recv.life.hasStaging, s.pipe.recv.published, s.decodeHbmB)) =
       some (2, false, some true, [.kv 0, .kv 1, .kv 2, .kv 3]) := by decide
 
-/-- `RecvLifecycleTest.BoundedLayerStagingFailureModesSettleAndReleaseStagingBlock` subcase 1 (`uuid = 201`).
-Framing as in `traceRecvCyclesEvs` (`streamProducer 3` in front). -/
+/-- `RecvLifecycleTest.BoundedLayerStagingFailureModesSettleAndReleaseStagingBlock`
+subcase 1 (`uuid = 201`, `recvTestDrives false`): H2D failure wakes blocked `Acquire` waiter. -/
 def traceRecvFailH2dWaiterEvs : List Ev :=
   streamProducer 3 ++ [.recvPullReply true] ++ recvIssueH2d 0 ++ recvIssueH2d 1 ++
   [.recvPushBegin, .recvAcquireBegin 2, .h2dReady 0, .h2dDone 0 false, .recvAcquireWait 2 false, .recvPushEnd] ++
@@ -173,15 +130,9 @@ theorem trace_recv_fail_h2d_with_waiter :
       (s.recvMgr.numFree, s.pipe.recv.life.hasStaging, s.pipe.recv.published)) =
       some (2, false, some false) := by decide
 
-/-- `RecvLifecycleTest.BoundedLayerStagingFailureModesSettleAndReleaseStagingBlock` subcase 2 (`uuid = 202`).
-The test drives the push lease directly: `GetSession(202)` + `TryBeginOp()`
-(`recvPushBegin`), `GetBlockChunks` (the `recvAcquire*` steps), `FailRecv`
-(`recvCancel`), then `EndOp()` (`recvPushEnd`), after which the session is
-`Done()` with the injected `kUnavailable` status and its staging block is back
-in the pool (`consumer.free_slots() == kSlots`); the model additionally checks
-that every host layer buffer is back (`recvMgr.numFree = numRecvSlots`), which
-`ReleaseAll()` in `ReleaseStagingLocked` guarantees. Only `beginPull` and
-`recvPullReply true` are framing (`recvTestDrives true`). -/
+/-- `RecvLifecycleTest.BoundedLayerStagingFailureModesSettleAndReleaseStagingBlock`
+subcase 2 (`uuid = 202`, `recvTestDrives true`): push abort after `GetBlockChunks`
+releases all host layer leases via `ReleaseAll()` at `EndOp()`. -/
 def traceRecvFailPushAbortEvs : List Ev :=
   [.beginPull, .recvPullReply true, .recvPushBegin] ++ recvAcquireOk 0 ++ [.recvCancel, .recvPushEnd, .recvPublish]
 
@@ -434,10 +385,9 @@ theorem mutant_missing_release_all_leaks_slot :
 #guard (match ModelCheck.check sysNoReleaseAll (events 1) violates 10 with
         | .counterexample _ => true | _ => false)
 
-/-! ## Trace tables for `LayerStaging/Coverage.lean` -/
+/-! ## Paired test and model-only trace tables -/
 
-/-- (GTest and subcase, initial state, trace, which events of the trace the
-test drives). -/
+/-- (GTest and subcase, initial state, trace, test-driven event predicate). -/
 def pairedWithStimulus : List (String × BoundedPipeline × List Ev × (Ev → Bool)) :=
   [("SendLifecycleTest.StagingLayerManagerCyclesHostLayerBuffers", init 4 2 2, traceSendCyclesEvs, sendTestDrives),
    ("RecvLifecycleTest.StagingLayerManagerCyclesHostLayerBuffers", init 4 2 2, traceRecvCyclesEvs, recvTestDrives false),

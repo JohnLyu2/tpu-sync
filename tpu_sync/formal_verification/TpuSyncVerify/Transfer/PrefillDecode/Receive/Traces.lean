@@ -14,29 +14,17 @@ namespace Recv
 
 /-! ## Replay and bounded search
 
-Concrete traces, checked by `decide`, that document the behaviours the model
-admits; and a bounded search confirming that no `Safe` violation is reachable
-within a few events of either initial state. The inductive proof above is the
-actual guarantee; the search guards against a modelling slip making the proof
-vacuous.
+Replay traces (`decide`) paired with `TransferReceiveSession` / manager GTests
+(`paired` and `modelOnly` below), plus bounded searches and mutants. -/
 
-Each trace is a named `def` so that `Coverage.lean` can measure which branches
-of `step` the replayed C++ tests reach; `paired` and `modelOnly` at the end
-of this section list them. -/
-
-/-- Two-layer push receive, each layer's push lease spanning its H2D dispatch
-and block accounting; both callbacks after both pushes. -/
+/-- Two-layer push receive with each stream lease spanning H2D dispatch and block accounting. -/
 def tr_normal : List Ev :=
   [.pushBegin, .h2dBegin, .h2dIssue true, .netAccount, .pushEnd,
    .pushBegin, .h2dBegin, .h2dIssue true, .netAccount, .pushEnd,
    .h2dReady, .h2dReady, .h2dDone true, .h2dDone true, .publish]
 
 /-- `RecvLifecycleTest.TcpLastLayerThenItsBlockReportRecordLastPacketOnceAndFinishOnce`:
-a two-layer push receive — each TCP stream issues its layer's copy, reports its
-blocks and closes its lease; the last dispatch completes the network phase
-(`netIssued`) and the last block report finds it complete (`!network_completed_`
-fails in `RecordBlockShardsReceivedLocked`, so nothing is re-recorded); the
-last H2D callback finishes the receive and it is published as done. -/
+two-layer push receive sets `netIssued` on the last dispatch, finishes in the last H2D callback, and publishes `done_recving`. -/
 theorem trace_normal :
     ((sysPush 2).run (tr_normal.take 8)).map
       (fun s => (s.netIssued, s.layersAccounted, s.life.done)) = some (true, 1, false) ∧
@@ -45,11 +33,8 @@ theorem trace_normal :
       (fun s => (s.life.done, s.published, s.completed)) = some (true, some true, 2) := by
   decide
 
-/-- `RecvLifecycleTest.OutOfOrderLayersSettleAfterEveryH2d`, as the session
-sees it: `OnLayerReceived` → `OnBlockShardsReceived` → callback, one layer at
-a time, with a poll between the layers that finds nothing to publish (which
-layer arrives first is `Pipeline`'s business; the counters here do not
-distinguish). -/
+/-- `RecvLifecycleTest.OutOfOrderLayersSettleAfterEveryH2d`: two layers complete
+one at a time, refusing an intermediate `publish` until both H2D callbacks run. -/
 def tr_layers_one_at_a_time : List Ev :=
   [.h2dBegin, .h2dIssue true, .netAccount, .h2dReady, .h2dDone true,
    .h2dBegin, .h2dIssue true, .netAccount, .h2dReady, .h2dDone true, .publish]
@@ -60,8 +45,8 @@ theorem trace_layers_one_at_a_time :
       (fun s => (s.life.done, s.life.hasStaging, s.published)) = some (true, false, some true) := by
   decide
 
-/-- `RecvLifecycleTest.DetailsReportWhenTheLastH2dLanded`: a one-layer receive
-whose only callback settles it; published on the next poll. -/
+/-- `RecvLifecycleTest.DetailsReportWhenTheLastH2dLanded` (and `RecvLifecycleTest.EmptyBlockReportIssuesNoH2d`):
+one-layer receive settles in its H2D callback and publishes `done_recving`. -/
 def tr_one_layer : List Ev :=
   [.h2dBegin, .h2dIssue true, .netAccount, .h2dReady, .h2dDone true, .publish]
 
@@ -70,13 +55,13 @@ theorem trace_one_layer :
       (fun s => (s.life.done, s.life.hasStaging, s.published)) = some (true, false, some true) := by
   decide
 
-/-- The poll sees `IsReadyToComplete` before the callback runs. -/
+/-- `pollReady` fires before the H2D callback runs. -/
 def tr_poll_before_callbacks : List Ev :=
   [.pushBegin, .h2dBegin, .h2dIssue true, .netAccount, .pushEnd, .h2dReady, .pollReady,
    .h2dDone true, .publish]
 
-/-- The poll can see `IsReadyToComplete` before the callbacks run; the session
-drains but is not published until they have. -/
+/-- Model-only: `pollReady` starts draining once futures are ready, but `publish`
+waits until the H2D callback ends its op. -/
 theorem trace_poll_before_callbacks :
     ((sysPush 1).run (tr_poll_before_callbacks.take 7)).map
       (fun s => (s.life.draining, s.life.done, s.completed)) = some (true, false, 0) ∧
@@ -85,26 +70,17 @@ theorem trace_poll_before_callbacks :
       (fun s => (s.published, s.completed)) = some (some true, 1) := by
   decide
 
-/-- The deadline fires while an H2D copy is in flight, on a pulled receive. -/
+/-- Deadline fires during an in-flight H2D copy on a pulled receive. -/
 def tr_deadline_during_copy : List Ev :=
   [.pullReply true, .h2dBegin, .h2dIssue true, .cancel, .h2dReady, .h2dDone true, .publish]
 
-/-- The same on a push-plan receive: what the two `RecvDrainTest`s below run. -/
+/-- Deadline fires during an in-flight H2D copy on a push-plan receive. -/
 def tr_deadline_during_copy_push : List Ev :=
   [.h2dBegin, .h2dIssue true, .cancel, .h2dReady, .h2dDone true, .publish]
 
 /-- `RecvDrainTest.ExpiredReceiveKeepsStagingUntilH2dEnds` and
-`RecvDrainTest.TimeoutDuringH2dDispatchKeepsStaging`: the deadline fires while
-an H2D copy is in flight (or while the thread is inside `H2dSyncDispatch` in
-`ExecuteLayerH2d`, after the `if (done_ || draining_)` re-check has passed —
-since `ExecuteLayerH2d` never re-reads `draining_`/`done_` after the re-check,
-that deadline linearises after `h2dIssue`). The session drains but does not
-settle until the copy's callback ends the op, and is then published as failed.
-Both tests seat the session with `RecvTestManager::AddRecv` (push-plan `Create`,
-no pull), so their replay is `tr_deadline_during_copy_push` on `sysPush 1`; the
-`sysLoad 1` state after `pullReply true` is lifecycle-identical and
-`tr_deadline_during_copy` keeps the `StartRead` shape to show the deadline
-landing on a pulled receive. -/
+`RecvDrainTest.TimeoutDuringH2dDispatchKeepsStaging`: deadline during H2D
+dispatch/copy keeps staging pinned until `h2dDone`, then publishes failure. -/
 theorem trace_deadline_during_copy :
     ((sysLoad 1).run (tr_deadline_during_copy.take 4)).map
       (fun s => (s.life.draining, s.life.done, s.life.hasStaging)) = some (true, false, true) ∧
@@ -116,18 +92,17 @@ theorem trace_deadline_during_copy :
       (fun s => (s.life.done, s.life.hasStaging, s.published)) = some (true, false, some false) := by
   decide
 
-/-- The session finishes between the two locks of `ExecuteLayerH2d`. -/
+/-- `Finish` lands between the first and second `mu_` scopes of `ExecuteLayerH2d`. -/
 def tr_finish_between_locks : List Ev := [.h2dBegin, .cancel, .h2dIssue true]
 
-/-- The race the second `if (done_ || draining_)` check in `ExecuteLayerH2d`
-closes: the session finishes between the two locks of `ExecuteLayerH2d`, so no
-copy is issued and the op is released (`EndRecvOpLocked()`). -/
+/-- Model-only: `ExecuteLayerH2d`'s `done_ || draining_` re-check skips dispatch
+and settles via `EndRecvOpLocked()`. -/
 theorem trace_finish_between_locks :
     ((sysPush 1).run tr_finish_between_locks).map
       (fun s => (s.issued, s.life.done)) = some (0, true) := by
   decide
 
-/-- A push cannot start once the session is draining. -/
+/-- `pushBegin` is refused once the session is draining. -/
 theorem trace_no_push_after_finish :
     (sysPush 1).run [.cancel, .pushBegin] = none := by
   decide
@@ -136,12 +111,8 @@ theorem trace_no_push_after_finish :
 def tr_net_completion_waits_for_h2d : List Ev :=
   [.h2dBegin, .h2dIssue true, .netAccount, .h2dReady, .h2dDone true, .publish]
 
-/-- `RecvLifecycleTest.NetworkCompletionWaitsForH2d`: the one layer's dispatch
-has already set `network_completed_` (`netIssued`, the last scope of
-`ExecuteLayerH2d`) when `OnBlockShardsReceived` (`netAccount`) reports its
-blocks, so the report is accounted and records nothing more, while the H2D copy
-is still running on the device; neither the poll nor publication can complete
-the session until the H2D copy finishes. -/
+/-- `RecvLifecycleTest.NetworkCompletionWaitsForH2d`: after `netAccount`, both
+`pollReady` and `publish` remain disabled until the H2D copy finishes. -/
 theorem trace_net_completion_waits_for_h2d :
     let pre := tr_net_completion_waits_for_h2d.take 3
     ((sysPush 1).run pre).map
@@ -152,22 +123,13 @@ theorem trace_net_completion_waits_for_h2d :
       (fun s => (s.life.done, s.life.hasStaging, s.published)) = some (true, false, some true) := by
   decide
 
-/-- A fast callback retires the session before the block accounting runs. -/
+/-- Fast H2D callback retires the session before block accounting runs. -/
 def tr_late_net_account_after_retire : List Ev :=
   [.h2dBegin, .h2dIssue true, .h2dReady, .h2dDone true, .publish]
 
-/-- `RecvLifecycleTest.LateBlockAccountingAfterRetirementIsANoOp`: a fast H2D
-callback finishes and retires the session before the block report runs; the
-late `netAccount` is ignored (`KVCacheManagerBase::OnBlockShardsReceived`
-returns `OkStatus()` on `absl::IsNotFound(session.status())` once the poll has
-dropped the session from `sessions_`, and `TransferReceiveSession::RecordBlockShards`
-returns `OkStatus()` on `done_ || draining_` while it is still seated). The same copy
-without the poll is
+/-- `RecvLifecycleTest.LateBlockAccountingAfterRetirementIsANoOp` and
 `RecvLifecycleTest.SessionRemainsValidAcrossAsyncH2dCallbacksAfterCallerDropsPtr`:
-the caller drops its `shared_ptr` after `OnDataReceived` issued the copy, the
-pending callback keeps the session and its staging slot alive (`hasStaging`
-until `h2dDone`), and the callback's `FinishLocked()` settles it and returns the
-slot. -/
+the H2D callback settles and releases staging, and a late `netAccount` is ignored. -/
 theorem trace_late_net_account_after_retire :
     ((sysPush 1).run (tr_late_net_account_after_retire.take 3)).map
       (fun s => (s.life.done, s.life.hasStaging)) = some (false, true) ∧
@@ -178,16 +140,13 @@ theorem trace_late_net_account_after_retire :
     (sysPush 1).run (tr_late_net_account_after_retire ++ [.netAccount]) = none := by
   decide
 
-/-- One of two issued copies fails while the other is in flight. -/
+/-- One of two issued H2D copies fails while the other is in flight. -/
 def tr_failed_h2d_waits_for_other_layer : List Ev :=
   [.h2dBegin, .h2dIssue true, .h2dBegin, .h2dIssue true, .h2dReady, .h2dDone false,
    .h2dReady, .h2dDone true, .publish]
 
-/-- `RecvDrainTest.FailedLayerWaitsForOtherH2dCopies` (and the 1-layer case
-`RecvLifecycleTest.SingleFailedH2dReportsFailureAndReturnsStaging`): two layers'
-H2D copies are issued; one fails while the other is still in flight; the session
-drains and keeps its staging until the remaining copy finishes, then publishes
-failure. -/
+/-- `RecvDrainTest.FailedLayerWaitsForOtherH2dCopies`: when layer 0's H2D fails,
+staging stays pinned until layer 1's H2D finishes, then failure is published. -/
 theorem trace_failed_h2d_waits_for_other_layer :
     let pre := tr_failed_h2d_waits_for_other_layer.take 6
     ((sysPush 2).run pre).map
@@ -197,8 +156,8 @@ theorem trace_failed_h2d_waits_for_other_layer :
       (fun s => (s.life.done, s.life.hasStaging, s.published)) = some (true, false, some false) := by
   decide
 
-/-- `RecvLifecycleTest.SingleFailedH2dReportsFailureAndReturnsStaging`: the only
-copy fails; the session settles in the callback. -/
+/-- `RecvLifecycleTest.SingleFailedH2dReportsFailureAndReturnsStaging`: single
+failing H2D copy settles in its callback and publishes failure. -/
 def tr_single_failed_h2d : List Ev :=
   [.h2dBegin, .h2dIssue true, .h2dReady, .h2dDone false, .publish]
 
@@ -207,17 +166,13 @@ theorem trace_single_failed_h2d :
       (fun s => (s.life.done, s.life.hasStaging, s.published)) = some (true, false, some false) := by
   decide
 
-/-- An open push lease across `cancel`. -/
+/-- Open push lease across `cancel`. -/
 def tr_push_lease_pins_staging_on_cancel : List Ev := [.pushBegin, .cancel, .pushEnd, .publish]
 
-/-- `RecvLifecycleTest.IncomingPushLeasePinsStagingDuringWriteAndRejectsWhenDraining`
-and `DemandStagingTest.UnregisteringInFlightReceiverDefersUntilItSettles`:
-an open incoming push lease (`pushBegin`) keeps staging pinned across `cancel`
-while rejecting new pushes, and releases staging when `pushEnd` completes.
-The `cancel, pushEnd` suffix is also what a failed push itself
-does (`EndIncomingPush` in `bts.cc` runs `session->Finish(status)` for a non-OK
-push status, then `session->EndOp()`):
-`RecvLifecycleTest.FailedIncomingPushImmediatelyFailsSessionAndReleasesStagingBeforeDeadline`. -/
+/-- `RecvLifecycleTest.IncomingPushLeasePinsStagingDuringWriteAndRejectsWhenDraining`,
+`DemandStagingTest.UnregisteringInFlightReceiverDefersUntilItSettles`, and
+`RecvLifecycleTest.FailedIncomingPushImmediatelyFailsSessionAndReleasesStagingBeforeDeadline`:
+an open push lease pins staging across `cancel` until `pushEnd`. -/
 theorem trace_push_lease_pins_staging_on_cancel :
     ((sysPush 1).run (tr_push_lease_pins_staging_on_cancel.take 2)).map
       (fun s => (s.life.draining, s.life.done, s.life.hasStaging)) = some (true, false, true) ∧
@@ -226,15 +181,12 @@ theorem trace_push_lease_pins_staging_on_cancel :
       (fun s => (s.life.done, s.life.hasStaging, s.published)) = some (true, false, some false) := by
   decide
 
-/-- The H2D copy and its callback finish inside the push lease. -/
+/-- H2D copy and callback finish while the push lease is still open. -/
 def tr_push_lease_outlives_h2d : List Ev :=
   [.pushBegin, .h2dBegin, .h2dIssue true, .h2dReady, .h2dDone true, .pushEnd, .publish]
 
 /-- `RecvLifecycleTest.IncomingPushLeaseSpansLayerH2dAndBlockAccountingBeforeReleasing`:
-even if the H2D copy and its callback finish inside the push stream
-(`BlockTransportServerPushSession::StartStream`) before `EndIncomingPush`
-runs, the open push lease (`pushes = 1`) keeps `done = false`
-and `hasStaging = true` until `pushEnd`. -/
+if H2D finishes before `EndIncomingPush`, `pushes = 1` holds settlement until `pushEnd`. -/
 theorem trace_push_lease_outlives_h2d :
     let pre := tr_push_lease_outlives_h2d.take 5
     ((sysPush 1).run pre).map
@@ -244,19 +196,16 @@ theorem trace_push_lease_outlives_h2d :
       (fun s => (s.life.done, s.life.hasStaging, s.published)) = some (true, false, some true) := by
   decide
 
-/-- A deadline while the pull handshake is pending; the reply then ends the op. -/
+/-- Deadline during pending pull handshake, followed by `pullReply false`. -/
 def tr_deadline_during_handshake : List Ev := [.cancel, .pullReply false, .publish]
 
-/-- An idle push-plan receiver times out or is cancelled. -/
+/-- Idle push-plan receiver cancelled or timed out. -/
 def tr_idle_cancel : List Ev := [.cancel, .publish]
 
-/-- `ControlHandshakeTest.ExpiredReceiveKeepsStagingUntilHandshakeEnds`, plus the
-idle push-plan cases `RecvLifecycleTest.ReceiveWithoutTrafficFailsAtItsDeadline`,
-`DemandStagingTest.UnregisteringIdleReceiverReleasesPlanAtOnce`, and
-`DemandStagingTest.DemandStagedReceiverPlanUnregistersWhenItSettles`: on
-`sysLoad 1`, a deadline while the pull handshake is still pending keeps staging
-pinned until `pullReply` ends the handshake op; on `sysPush 1` with no admitted
-push, cancelling or timing out settles and releases staging at once. -/
+/-- `ControlHandshakeTest.ExpiredReceiveKeepsStagingUntilHandshakeEnds`,
+`RecvLifecycleTest.ReceiveWithoutTrafficFailsAtItsDeadline`, `RecvLifecycleTest.GetSessionResolvesActiveRecvAndReturnsNotFoundAfterRetirement`,
+`DemandStagingTest.UnregisteringIdleReceiverReleasesPlanAtOnce`, and `DemandStagingTest.DemandStagedReceiverPlanUnregistersWhenItSettles`:
+pending handshake pins staging across `cancel`, while an idle push receive settles at once. -/
 theorem trace_deadline_during_handshake :
     ((sysLoad 1).run [.cancel]).map
       (fun s => (s.life.draining, s.life.done, s.life.hasStaging)) = some (true, false, true) ∧
@@ -308,11 +257,8 @@ def netAccountUnordered (s : Recv) : Option Recv :=
         | .counterexample _ => true
         | _ => false)
 
-/-- Mutant for `NoOpLeak`: `ExecuteLayerH2d` returns early on the second
-`if (done_ || draining_)` check without calling `EndRecvOpLocked()`. A cancel
-between the two locks leaks the op: `inFlight` stays positive with no enabled
-drain event, so the session never settles (`SettleSafe` holds vacuously,
-`NoOpLeak` catches it). -/
+/-- Mutant: returning on `ExecuteLayerH2d`'s `done_ || draining_` re-check
+without `EndRecvOpLocked()` leaks `inFlight > 0` (`NoOpLeak`). -/
 def h2dIssueLeak (ok : Bool) (s : Recv) : Option Recv :=
   if s.pending = 0 then none
   else
@@ -333,15 +279,9 @@ def h2dIssueLeak (ok : Bool) (s : Recv) : Option Recv :=
 
 /-! ## Failure phase (`TransferDetails`)
 
-As on the send side: `FinishLocked(status, phase)` latches `failed_phase_` from
-the explicit `kH2dPhase` in the `ExecuteLayerH2d` paths (`FinishLocked(future_or.status(), kH2dPhase)`
-and `self->FinishLocked(status_or.status(), kH2dPhase)`) and otherwise from
-`CurrentPhaseLocked` (`handshake_pending_` → `connect`, `network_completed_` →
-`h2d`, else `receive`; a host destination, outside this model, is never in
-`h2d`); `Details()` reports it (`RetireSettledSessionLocked`:
-`transfer_details_[req_id] = recv->Details()`). Not state;
-`phase` evaluates `CurrentPhaseLocked` on the model (`pullPending` is
-`handshake_pending_`, `networkCompleted` is `network_completed_`). -/
+Evaluates `TransferReceiveSession::CurrentPhaseLocked` (`phase`) and the
+`failed_phase_` latched by `FinishLocked(status, phase)` (`failedPhase`) for
+`Details()` reporting. -/
 
 /-- The three phases of `TransferReceiveSession::CurrentPhaseLocked`. -/
 inductive Phase
@@ -354,38 +294,27 @@ def phase (s : Recv) : Phase :=
   else if networkCompleted s then .h2d
   else .receive
 
-/-- The phase `FinishLocked` latches when `e` fails in `s` while
-`s.life.statusOk = true` (first error wins: `if (!status.ok() && status_.ok())`):
-the H2D dispatch failure and the H2D completion callback pass `kH2dPhase`; the
-pull reply (`self->FinishLocked(pull_status)`, run only while the receive is
-not draining) and every external `Finish(error)` take the current phase. At
-`numLayers = 0`, `phase` says `h2d` where C++ says `receive`
-(`network_completed_` is never set there, see `networkCompleted`). -/
+/-- Phase latched by `FinishLocked` when `e` fails while `statusOk = true`
+(explicit `kH2dPhase` on H2D dispatch/callback failure, else `CurrentPhaseLocked`). -/
 def failedPhase (s : Recv) : Ev → Phase
   | .h2dIssue false => .h2d
   | .h2dDone false => .h2d
   | _ => phase s
 
 /-- `RecvLifecycleTest.DetailsSayAReceiveTimedOutWaitingForData`: a push-plan
-receive with no traffic expires in `receive` and is reported failed. -/
+receive with no traffic expires in `receive` and publishes failure. -/
 theorem trace_details_receive_timed_out_waiting_for_data :
     ((sysPush 1).run []).map (fun s => failedPhase s .cancel) = some .receive ∧
     ((sysPush 1).run tr_idle_cancel).map (fun s => (s.life.done, s.published)) =
       some (true, some false) := by
   decide
 
-/-- Layer 0's copy fails before its blocks were accounted. -/
+/-- Layer 0's H2D copy fails before block accounting. -/
 def tr_details_failed_upload_in_h2d : List Ev :=
   [.h2dBegin, .h2dIssue true, .h2dReady, .h2dDone false, .publish]
 
 /-- `RecvLifecycleTest.DetailsSayAFailedUploadFailedInH2dWhileDataArrives`:
-layer 0's H2D copy fails before its blocks were accounted. On the test's
-one-layer receive the dispatch of that copy already set `network_completed_`
-(`dispatched_layers_.size() == base_->num_layers()`), so `CurrentPhaseLocked`
-would say `h2d` by itself; with a second layer still undispatched it would say
-`receive`, and only the callback's explicit `kH2dPhase`
-(`self->FinishLocked(status_or.status(), kH2dPhase)`) reports the failure in
-`h2d`. -/
+the H2D callback's explicit `kH2dPhase` latches `.h2d` even when `phase = .receive`. -/
 theorem trace_details_failed_upload_in_h2d :
     let pre := tr_details_failed_upload_in_h2d.take 3
     ((sysPush 1).run pre).map (fun s => (phase s, failedPhase s (.h2dDone false))) =
@@ -396,14 +325,11 @@ theorem trace_details_failed_upload_in_h2d :
       (fun s => (s.life.done, s.life.hasStaging, s.published)) = some (true, false, some false) := by
   decide
 
-/-- The only copy's `H2dSyncDispatch` fails. -/
+/-- `H2dSyncDispatch` fails on layer 0. -/
 def tr_failed_h2d_dispatch : List Ev := [.h2dBegin, .h2dIssue false, .publish]
 
-/-- `RecvLifecycleTest.FailedH2dDispatchFailsAndSettlesTheReceive`
-(`hooks::kTransferRecvSessionH2dDispatch`): the dispatch fails
-(`FinishLocked(future_or.status(), kH2dPhase); EndRecvOpLocked()`), no copy is
-issued, the op it took is released and the receive settles at once in `h2d`;
-the poll reports it failed. -/
+/-- `RecvLifecycleTest.FailedH2dDispatchFailsAndSettlesTheReceive`: failed
+`H2dSyncDispatch` latches `.h2d`, releases its op, settles at once, and publishes failure. -/
 theorem trace_failed_h2d_dispatch :
     ((sysPush 1).run (tr_failed_h2d_dispatch.take 1)).map
       (fun s => failedPhase s (.h2dIssue false)) = some .h2d ∧
@@ -412,30 +338,24 @@ theorem trace_failed_h2d_dispatch :
       some (0, true, false, some false) := by
   decide
 
-/-- A second `Finish(error)` on a draining receive. -/
+/-- Second `Finish(error)` on an already-draining receive. -/
 def tr_second_finish_noop : List Ev :=
   [.h2dBegin, .h2dIssue true, .cancel, .cancel, .h2dReady, .h2dDone true, .publish]
 
-/-- `RecvLifecycleTest.SecondFinishOnAFailedReceiveIsANoOp`: the second
-`Finish(error)` finds `status_` already set and `draining_` already true
-(`if (!status.ok() && status_.ok())`, `if (draining_) return;`), so the state
-after it is the state before it; the copy's callback settles the receive and it
-is reported failed once. -/
+/-- `RecvLifecycleTest.SecondFinishOnAFailedReceiveIsANoOp`: a repeat `cancel`
+leaves the draining session unchanged until the H2D callback settles it. -/
 theorem trace_second_finish_noop :
     (sysPush 1).run (tr_second_finish_noop.take 4) = (sysPush 1).run (tr_second_finish_noop.take 3) ∧
     ((sysPush 1).run tr_second_finish_noop).map
       (fun s => (s.life.done, s.life.hasStaging, s.published)) = some (true, false, some false) := by
   decide
 
-/-- The push lease closes while the layer's copy is still running. -/
+/-- Push lease closes while the H2D copy is still in flight. -/
 def tr_push_lease_closes_before_copy : List Ev :=
   [.pushBegin, .h2dBegin, .h2dIssue true, .netAccount, .pushEnd, .h2dReady, .h2dDone true, .publish]
 
-/-- `RecvLifecycleTest.PushLeaseClosingBeforeTheCopyEndsDoesNotSettle`: the
-usual order for an asynchronous copy — `EndOp` for the push lease runs while
-the copy is in flight and neither settles the receive nor returns its staging
-(`pushEnd` on a session that is not draining is a no-op on the lifecycle); the
-callback does both. -/
+/-- `RecvLifecycleTest.PushLeaseClosingBeforeTheCopyEndsDoesNotSettle`: `pushEnd`
+while H2D runs keeps `inFlight = 1` and `hasStaging = true` until `h2dDone`. -/
 theorem trace_push_lease_closes_before_copy :
     let pre := tr_push_lease_closes_before_copy.take 5
     ((sysPush 1).run pre).map
@@ -446,15 +366,12 @@ theorem trace_push_lease_closes_before_copy :
       (fun s => (s.life.done, s.life.hasStaging, s.published)) = some (true, false, some true) := by
   decide
 
-/-- A cancelled receive whose only copy then fails. -/
+/-- Cancelled receive whose in-flight H2D copy subsequently fails. -/
 def tr_cancelled_then_copy_fails : List Ev :=
   [.h2dBegin, .h2dIssue true, .cancel, .h2dReady, .h2dDone false, .publish]
 
-/-- `RecvDrainTest.CancelledReceiveWhoseCopyThenFailsStaysCancelled`: the
-callback's `FinishLocked(status_or.status(), kH2dPhase)` on a draining receive
-keeps the first error (`if (!status.ok() && status_.ok())` fails) and ends the
-last op, which settles the receive; it is reported failed once. The model does
-not distinguish the two errors; `Lifecycle.finishLocked` keeps the first. -/
+/-- `RecvDrainTest.CancelledReceiveWhoseCopyThenFailsStaysCancelled`: first
+error wins in `FinishLocked` and `h2dDone false` settles the draining receive. -/
 theorem trace_cancelled_then_copy_fails :
     ((sysPush 1).run (tr_cancelled_then_copy_fails.take 3)).map
       (fun s => (s.life.draining, s.life.done, s.life.hasStaging)) = some (true, false, true) ∧
@@ -463,18 +380,14 @@ theorem trace_cancelled_then_copy_fails :
     (sysPush 1).run (tr_cancelled_then_copy_fails ++ [.publish]) = none := by
   decide
 
-/-- Two layers completed by Peregrine posts: every layer's copy is issued inside
-its own push lease and no block report ever arrives. -/
+/-- Two layers completed without block reports (Peregrine layer completions). -/
 def tr_peregrine_layers : List Ev :=
   [.pushBegin, .h2dBegin, .h2dIssue true, .pushEnd,
    .pushBegin, .h2dBegin, .h2dIssue true, .pushEnd,
    .h2dReady, .h2dDone true, .h2dReady, .h2dDone true]
 
 /-- `RecvLifecycleTest.PeregrineLayerCompletionsRecordLastPacketOnceAndFinishAfterH2d`:
-with no block report, `network_completed_` is set by the dispatch of the last
-layer (`dispatched_layers_.size() == base_->num_layers()` in `ExecuteLayerH2d`,
-`netIssued`), not before; the receive still waits for both callbacks and the
-last one finishes it. -/
+without `netAccount`, the last layer's `h2dIssue` sets `netIssued` and the last `h2dDone` settles OK. -/
 theorem trace_peregrine_layers :
     ((sysPush 2).run (tr_peregrine_layers.take 4)).map
       (fun s => (s.netIssued, decide (networkCompleted s))) = some (false, false) ∧
@@ -486,21 +399,14 @@ theorem trace_peregrine_layers :
       (fun s => (s.life.done, s.life.statusOk, s.life.hasStaging)) = some (true, true, false) := by
   decide
 
-/-- Both copies finish while the last TCP stream still holds its push lease,
-before that stream reports its blocks. -/
+/-- Both H2D callbacks run under the open second push lease before its block report. -/
 def tr_tcp_h2d_before_last_report : List Ev :=
   [.pushBegin, .h2dBegin, .h2dIssue true, .netAccount, .pushEnd,
    .pushBegin, .h2dBegin, .h2dIssue true, .h2dReady, .h2dReady, .h2dDone true, .h2dDone true,
    .pushEnd, .publish]
 
 /-- `RecvLifecycleTest.TcpH2dFinishingBeforeLastBlockReportRecordsLastPacketAndFinishesOnce`:
-the last layer's dispatch completes the network phase (`netIssued`); both
-callbacks run under the open push lease, the last finishes the receive
-(`draining`, not `done`: `pushes = 1`); the stream's late block report is
-ignored (`RecordBlockShards` returns at `if (done_ || draining_ || ...)`, so
-`netAccount` is refused) and `EndOp` for the lease settles it. (The sibling
-`RecvLifecycleTest.TcpLastLayerThenItsBlockReportRecordLastPacketOnceAndFinishOnce`,
-where the report precedes the copies, is `tr_normal`.) -/
+both callbacks finish under the open push lease (`draining`), refusing late `netAccount` before `pushEnd` settles. -/
 theorem trace_tcp_h2d_before_last_report :
     let pre := tr_tcp_h2d_before_last_report.take 12
     ((sysPush 2).run pre).map
@@ -511,13 +417,11 @@ theorem trace_tcp_h2d_before_last_report :
       (fun s => (s.life.done, s.life.hasStaging, s.published)) = some (true, false, some true) := by
   decide
 
-/-- The producer accepts the pull; the receive later fails in `receive`. -/
+/-- Producer accepts the pull, then the receive fails in `receive`. -/
 def tr_accepted_pull : List Ev := [.pullReply true, .cancel, .publish]
 
 /-- `ControlHandshakeTest.AcceptedPullAdvancesReceivePhaseAndReleasesHandshakeOp`:
-an OK reply clears `handshake_pending_` and ends the handshake op without
-touching the status; a failure after it settles the receive at once in
-`receive` rather than leaving it draining in `connect`. -/
+`pullReply true` clears `pullPending` and releases the handshake op (`phase = .receive`). -/
 theorem trace_accepted_pull :
     ((sysLoad 1).run (tr_accepted_pull.take 1)).map
       (fun s => (s.pullPending, s.life.inFlight, s.life.draining, phase s)) =
@@ -527,14 +431,11 @@ theorem trace_accepted_pull :
     ((sysLoad 1).run tr_accepted_pull).map (fun s => s.published) = some (some false) := by
   decide
 
-/-- The deadline sweep fails the receive while the handshake is pending; the
-producer then accepts. -/
+/-- Deadline sweep fails the receive in `connect` before `pullReply true`. -/
 def tr_accepted_pull_after_deadline : List Ev := [.cancel, .pullReply true, .publish]
 
 /-- `ControlHandshakeTest.AcceptedPullAfterDeadlineSweepSettlesExpiredReceive`:
-the sweep's `Finish(DeadlineExceeded)` lands in `connect` and leaves the
-handshake op in flight; the OK reply keeps that status (`pullReply true` only
-ends the op) and settles the receive, which is reported failed. -/
+`cancel` latches `.connect`, and `pullReply true` ends the op to settle as failed. -/
 theorem trace_accepted_pull_after_deadline :
     ((sysLoad 1).run []).map (fun s => failedPhase s .cancel) = some .connect ∧
     ((sysLoad 1).run (tr_accepted_pull_after_deadline.take 1)).map
@@ -544,18 +445,12 @@ theorem trace_accepted_pull_after_deadline :
       some (true, false, false, some false) := by
   decide
 
-/-- The producer rejects the pull (or the connection is refused). -/
+/-- Producer rejects the pull (or connection is refused). -/
 def tr_details_rejected_pull : List Ev := [.pullReply false, .publish]
 
 /-- `ControlHandshakeTest.RejectedPullReportsWhyAndWhichProducerRejectedIt` and
-`ControlHandshakeTest.RefusedConnectionKeepsItsStatusCode`: a pull the producer
-rejects, or whose connection is refused, fails in `connect`
-(`handshake_pending_` still set when `on_response` runs
-`self->FinishLocked(pull_status)`) and is reported failed. The two tests differ
-only in the status code and message carried by `TransferDetails`
-(`FailedPrecondition` with the producer's message on `response->status != 0` vs.
-the transport's own `response.status().code()`), which the model does not
-distinguish: both are `pullReply false`. -/
+`ControlHandshakeTest.RefusedConnectionKeepsItsStatusCode`: `pullReply false`
+fails in `.connect` and settles at once. -/
 theorem trace_details_rejected_pull :
     ((sysLoad 1).run []).map (fun s => (phase s, failedPhase s (.pullReply false))) =
       some (.connect, .connect) ∧
@@ -563,18 +458,12 @@ theorem trace_details_rejected_pull :
       (fun s => (s.life.done, s.life.hasStaging, s.published)) = some (true, false, some false) := by
   decide
 
-/-- The data outruns the control reply, the only copy lands, and the reply then
-fails. -/
+/-- Data completes before a failing control reply arrives. -/
 def tr_late_reply_failure_keeps_verdict : List Ev :=
   [.h2dBegin, .h2dIssue true, .h2dReady, .h2dDone true, .pullReply false, .publish]
 
-/-- A receive that settled before its pull reply keeps its verdict: the last
-callback's `FinishLocked()` drains it with an OK status while the handshake op
-is still open; the failed reply finds `draining_` set, so `on_response` skips
-`FinishLocked(pull_status)` (`if (!pull_status.ok() && !self->draining_)`) and
-only ends the op, which settles the receive; it is published as done. The
-first-error rule of `FinishLocked` is not consulted (contrast
-`trace_accepted_pull_after_deadline`, where the deadline's error came first). -/
+/-- Model-only: when H2D finishes OK before `pullReply false`, `on_response`
+sees `draining_` and skips `FinishLocked`, preserving the OK verdict. -/
 theorem trace_late_reply_failure_keeps_verdict :
     ((sysLoad 1).run (tr_late_reply_failure_keeps_verdict.take 4)).map
       (fun s => (s.life.draining, s.life.done, s.life.statusOk, s.pullPending)) =
@@ -584,19 +473,9 @@ theorem trace_late_reply_failure_keeps_verdict :
       some (true, true, false, some true) := by
   decide
 
-/-! ## Which traces stand for a C++ test
+/-! ## Paired C++ test and model-only trace tables -/
 
-`paired` lists every trace above whose docstring names the C++ test it
-replays, with the initial state that test starts from; `modelOnly` lists the
-rest. `Coverage.lean` measures which branches of `step` the first set reaches. -/
-
-/-- (C++ test, initial state, trace). A trace is cut (`take`) where the
-test stops short of it, with one exception: the two `RecvLifecycleTest.Tcp…`
-tests build their session with `TransferReceiveSession::Create` without seating
-it in the manager's `sessions_` and never poll (`CompleteReadRaw`); their last
-lifecycle check is `EXPECT_TRUE(session->Done())`, while their traces
-(`tr_normal`, `tr_tcp_h2d_before_last_report`) keep a final `publish` that no
-manager poll in the test performs. -/
+/-- (C++ test, initial state, trace). -/
 def paired : List (String × Recv × List Ev) :=
   [("RecvLifecycleTest.OutOfOrderLayersSettleAfterEveryH2d", initPush 2, tr_layers_one_at_a_time),
    ("RecvLifecycleTest.DetailsReportWhenTheLastH2dLanded", initPush 1, tr_one_layer),

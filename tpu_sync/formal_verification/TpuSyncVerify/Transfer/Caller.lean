@@ -115,49 +115,42 @@ with the transfer issued (`TPUConnectorScheduler.update_state_after_alloc` and
 touches a transfer-held block, so the model starts there (`init`, `mwInit`).
 
 Below the engine sits tpu-sync, abstracted to the publications of
-`PrefillDecode/Pipeline.lean` and `Reshard/Pipeline.lean`: `sendPub` is
-`send.published` and `recvPub` is `recv.published`. In
-`KVCacheManagerWithTransfer::CompleteReadWithDetails` (`mgr.cc`), one loop over
-`sessions_` (`for (auto it = sessions_.begin(); it != sessions_.end();)`) sweeps
-deadlines (one `session->deadline() <= now` arm for every session kind) and
-hands every settled session to
-`KVCacheManagerWithTransfer::RetireSettledSessionLocked`, whose three arms —
-`TransferReceiveSession` on D, the pool-reshard sessions the manager tells
-apart by the `SessionRole` of their `SessionEntry` (`kPoolReshardSend` on P,
-`kPoolReshardReceive` on D), and `TransferSendSession` on P — write into the
-same three lists (`done_sending_`, `done_recving_`, `failed_recving_`) under the
-`req_id` the entry carries, and erase the session;
-the pool-reshard arm writes through
-`KVCacheManagerWithTransfer::RecordPoolReshardTerminalLocked`,
-which for a single-plan request (no `sub_plan_chains_` entry for its `req_id`)
-is the same
-`(status.ok() ? done : failed_recving_).insert(req_id)` and for a request
-coordinated as a chain of sub-plans (tracked as `SubPlanChainProgress::sub_sessions`)
-reports one terminal per request (when its
-last sub-plan settles, or at its first failed sub-plan — `SweepSubPlanChainsLocked`
-fails a chain whose next sub-plan never arrives; the one-terminal property is
-`Reshard/SubPlanChain.lean`'s, under its assumptions A6 and A7). The three
-lists have writers besides `RetireSettledSessionLocked` from this sweep, all
-under the same `mu_`: `RetireSettledSessionLocked` also runs inline from
-`StartRead`, `EmplaceRecvSessionLocked`, `RegisterActivePlan` (both `is_sender`
-and receiver arms), `PoolReshardPush` and `PoolReshardRegisterRecv` when a new
-registration finds a settled incumbent (for pool-reshard roles writing through
-`RecordPoolReshardTerminalLocked`); `NotifyForRead` inserts into `done_sending_`
-when the ack
-for its uuid has already arrived; `StartRead` inserts into `failed_recving_`
-on a duplicate uuid, a session creation failure and a registration failure;
-and `SweepSubPlanChainsLocked` inserts a stalled chain's `req_id` into
-`failed_recving_`. A receive that does not track completion
-(`tracks_completion()` false) is erased unreported. The model abstracts all
-of these to one publication per side. Each publication is
-set once, by `pOutcome ok` / `dOutcome ok` (or per worker by `pWorker w ok` /
-`dWorker w ok`), with `ok = false` covering a failed push or pull *and* a send
-nobody pulled before `timeout_s` (both `(failed ? failed_recving_ : done_sending_)`
-in `RetireSettledSessionLocked` and timed-out sends go to `failed_recving_`; the connectors pass
-`TPU_P2P_WAIT_PULL_TIMEOUT`, 180 s, as `timeout_s` in
-`TPUConnectorWorker.register_kv_caches` and `tpu_connector.py`
-`get_p2p_wait_pull_timeout()`). Which value is published is
-nondeterministic here; the `Pipeline.lean` modules say when each is possible.
+`PrefillDecode/Pipeline.lean` and `Reshard/Pipeline.lean` (`sendPub` =
+`send.published`, `recvPub` = `recv.published`):
+
+* **Poll sweep (`KVCacheManagerWithTransfer::CompleteReadWithDetails`, `mgr.cc`):**
+  one loop over `sessions_` (`for (auto it = sessions_.begin(); it != sessions_.end();)`)
+  sweeps deadlines (`session->deadline() <= now` across every session kind) and
+  passes each settled session to
+  `KVCacheManagerWithTransfer::RetireSettledSessionLocked`, which erases it and
+  inserts its `SessionEntry`'s `req_id` into `done_sending_`, `done_recving_`,
+  or `failed_recving_` across three arms: `TransferReceiveSession` on D,
+  pool-reshard sessions distinguished by `SessionEntry::role`
+  (`kPoolReshardSend` on P, `kPoolReshardReceive` on D), and
+  `TransferSendSession` on P. A receive with `tracks_completion()` false is
+  erased unreported.
+* **Pool-reshard chains (`RecordPoolReshardTerminalLocked` / `SweepSubPlanChainsLocked`):**
+  a single-plan request (no `sub_plan_chains_` entry for `req_id`) writes
+  `(status.ok() ? done : failed_recving_).insert(req_id)` directly; a
+  multi-window sub-plan chain (`SubPlanChainProgress::sub_sessions`) reports one
+  terminal per request when its last sub-plan settles, at its first failure, or
+  when `SweepSubPlanChainsLocked` fails a stalled chain (see
+  `Reshard/SubPlanChain.lean` for the chain model and its caller assumptions).
+* **Other writers under `mu_`:** `RetireSettledSessionLocked` also runs inline
+  when `StartRead`, `EmplaceRecvSessionLocked`, `RegisterActivePlan` (sender or
+  receiver), `PoolReshardPush`, or `PoolReshardRegisterRecv` sees a settled
+  incumbent; `NotifyForRead` inserts into `done_sending_` if the ack for its
+  uuid already arrived; `StartRead` inserts into `failed_recving_` on duplicate
+  uuid, session-creation failure, or registration failure.
+* **Model abstraction:** all of these collapse to one nondeterministic
+  publication per side, set once by `pOutcome ok` / `dOutcome ok` (or per worker
+  by `pWorker w ok` / `dWorker w ok`). `ok = false` covers failed pushes/pulls
+  and unpulled sends expiring at `timeout_s` (both
+  `(failed ? failed_recving_ : done_sending_)` in `RetireSettledSessionLocked`
+  and timed-out sends land in `failed_recving_`; connectors pass
+  `TPU_P2P_WAIT_PULL_TIMEOUT`, 180 s, via `TPUConnectorWorker.register_kv_caches`
+  and `tpu_connector.py` `get_p2p_wait_pull_timeout()`). Which outcome occurs is
+  left to the `Pipeline.lean` models.
 
 Between tpu-sync and the scheduler sits the **connector**. Per request and per
 step it sees at most one of the three `poll_stats()` lists and produces a
