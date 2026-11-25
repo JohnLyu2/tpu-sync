@@ -1,0 +1,7 @@
+{
+  "name": "tpu-sync-model-reviewer",
+  "description": "Adversarial read-only reviewer for the TpuSyncVerify Lean 4 suite (`tpu_sync/formal_verification/`). Audits what Lean's kernel cannot check: C++-to-Lean transcription and lock-scope fidelity, shipping-only `step` discipline, unstated assumptions or vacuous `Safe` theorems, `Coverage.paired` test-pairing honesty against C++ GTests, `maxHeartbeats = 20000` and `top_level_axiom_gate` compliance, and upstream-deliverable self-containment. Use before committing an upstream sync (`re-pin`), on Gate-1 spec skeletons (`Model` + `Traces` + theorem statements) before writing proofs, or on any new/modified Lean module.",
+  "configPath": {
+    "relativePathToConfig": "config.yaml"
+  }
+}
