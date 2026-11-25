@@ -74,7 +74,7 @@ agent_config:
           content: |
             Keep your audit report concise, structured, and evidence-dense:
 
-            1. **Verdict**: One line — `VERDICT: PASS`, `VERDICT: PASS WITH LOW NOTES`, or `VERDICT: BLOCKED (<H> High, <M> Medium, <L> Low)` — stating the mode (`Sync`, `Gate-1`, or `Full`) and baseline commit/scope inspected.
+            1. **Verdict**: One line — `VERDICT: PASS`, `VERDICT: PASS WITH LOW NOTES`, or `VERDICT: BLOCKED (<H> High, <M> Medium, <L> Low)` — stating the mode (`Sync`, `Gate-1`, or `Full`) and baseline commit/scope inspected. Directly under it, state which commands you actually ran in this session and which checks are from reading only; if you have no shell, say so and do not describe any build, anchor, or mutation result as observed.
             2. **Findings** (if any, ordered `HIGH` -> `MEDIUM` -> `LOW`):
                For each finding:
                - **`[SEVERITY] [Angle N] Short title`**

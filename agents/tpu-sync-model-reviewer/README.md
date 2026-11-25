@@ -26,7 +26,7 @@
 ## Setup & Invocation
 
 1. **Via `agents.json` discovery**: Register this repository's `agents` directory (`"entries": [{ "path": "agents" }]` in `agents.json`) and invoke `@tpu-sync-model-reviewer` or `invoke_subagent` with `TypeName: "tpu-sync-model-reviewer"`.
-2. **Ad-hoc in any session (zero config)**: Have the main agent read [`config.yaml`](config.yaml) and register `tpu-sync-model-reviewer` on the fly with `define_subagent` (`EnableWriteTools: false` or read-only command verification), then launch it with `invoke_subagent` on the target diff or module list.
+2. **Ad-hoc in any session**: Have the main agent read [`config.yaml`](config.yaml) and register `tpu-sync-model-reviewer` on the fly with `define_subagent`, then launch it with `invoke_subagent` on the target diff or module list. An ad-hoc reviewer defined without write tools has **no shell**: it can read files but cannot run `git diff`, `lake build`, `resolve_anchors.py`, or `run_lean.sh`, so its report is from reading only. In that case the caller must run the build and anchor check, hand the reviewer the diff text, and treat any "builds green" or "mutation survives" statement in the report as unverified reasoning. Granting write tools gives it a shell but also edit tools; the read-only rule then rests on the prompt alone.
 
 ### Example Prompts
 
