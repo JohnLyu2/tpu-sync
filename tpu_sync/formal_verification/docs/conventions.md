@@ -182,7 +182,8 @@ genuinely requires one).
 and uses neither `native_decide` nor `bv_decide`, so every theorem depends on
 at most Lean's three standard axioms (`propext`, `Classical.choice`,
 `Quot.sound`); `#print axioms <theorem>` shows it, and `TpuSyncVerify.lean`
-guards `#print axioms` over the top-level theorems during `lake build`. The
+guards `#print axioms` over the theorems it lists (`top_level_axiom_gate`: the
+non-trace theorems named in the docs' theorem columns) during `lake build`. The
 only dependency is the Lean core and `Std` that ship with the toolchain.
 
 A `theorem` is checked by Lean's kernel. A `#guard` is not a theorem: it
