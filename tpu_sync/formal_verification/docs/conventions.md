@@ -172,13 +172,18 @@ observable properties, and `reachable_safe` is the theorem to cite.
 **Proof shape.** Proofs are `induction` on `Reachable` and `cases` on the
 event, with a lemma per event where a case is long. Progress is a `drainRank`
 measure plus a one-step `drain_step` lemma, discharged through
-`System.settles_of_rank`.
+`System.settles_of_rank`. `lakefile.toml` caps `maxHeartbeats` at `20000`
+(one-tenth of Lean's default): decompose slow proofs into helper lemmas rather
+than adding `set_option maxHeartbeats` on `theorem` declarations (local
+overrides are reserved for bounded `#guard` / `decide` evaluations if a domain
+genuinely requires one).
 
 **No `sorry`, no added axioms, no Mathlib.** The corpus declares no `axiom`
 and uses neither `native_decide` nor `bv_decide`, so every theorem depends on
 at most Lean's three standard axioms (`propext`, `Classical.choice`,
-`Quot.sound`); `#print axioms <theorem>` shows it. The only dependency is the
-Lean core and `Std` that ship with the toolchain.
+`Quot.sound`); `#print axioms <theorem>` shows it, and `TpuSyncVerify.lean`
+guards `#print axioms` over the top-level theorems during `lake build`. The
+only dependency is the Lean core and `Std` that ship with the toolchain.
 
 A `theorem` is checked by Lean's kernel. A `#guard` is not a theorem: it
 evaluates a `Bool` during the build and fails the build if the result is

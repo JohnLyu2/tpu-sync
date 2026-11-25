@@ -222,14 +222,280 @@ private theorem cancel_exit_preserves {s : BoundedPipeline} {p : Pipeline} (hs :
 @[simp] private theorem endOp_pooled (s : Send) : s.endOp.pooled = s.pooled := by unfold Send.endOp; split <;> rfl
 @[simp] private theorem endOp_woken (s : Send) : s.endOp.woken = s.woken := by unfold Send.endOp; split <;> rfl
 
+private theorem step_send_start {s s' : BoundedPipeline}
+    (hp : Pipeline.Inv s.pipe) (hs : SendSideInv s)
+    (hst : pipeStep s (.send .start) = some s') : SendSideInv s' := by
+  have hcnt := hp.send.counters; unfold Send.CountersOrdered at hcnt
+  have hpc := hp.send.pull_claimed; unfold Send.PullClaimed at hpc
+  simp only [pipeStep, syncPipe, Pipeline.step, Pipeline.sendStep, Send.step,
+             Send.start, Option.map_eq_some_iff] at hst
+  rcases hst with ⟨_, ⟨snd, hsnd, rfl⟩, rfl⟩; split at hsnd <;> try cases hsnd
+  have hst0 : s.pipe.send.started = false := by cases h : s.pipe.send.started <;> simp_all
+  have hloop0 := hs.loopBeforeStart hst0
+  have hd2h0 : s.pipe.send.d2hIssued = 0 := by
+    cases k : s.pipe.send.d2hIssued
+    · rfl
+    · exact absurd (hpc.2 (Or.inr (by omega))) (by simp [hst0])
+  have hpend0 : s.pipe.send.d2hPending = false := by
+    cases h : s.pipe.send.d2hPending
+    · rfl
+    · exact absurd (hpc.2 (Or.inl h)) (by simp [hst0])
+  have hq0 : s.pipe.send.queued = 0 := by
+    cases h : s.pipe.send.queued
+    · rfl
+    · exact absurd (hp.send.queued_started (by omega)) (by simp [hst0])
+  have hd0 : s.pipe.send.life.done = false := by cases h : s.pipe.send.life.done <;> simp_all
+  have ⟨hf2, hf3, hf4, hf5, hf6⟩ : snd.d2hPending = false ∧ snd.d2hIssued = 0 ∧
+      snd.h2hIssued = 0 ∧ snd.pooled = 0 ∧ snd.woken = 0 := by
+    split at hsnd <;> simp only [Option.some.injEq] at hsnd <;> subst hsnd
+    · dsimp [Send.finish]; exact ⟨hpend0, hd2h0, by omega, by omega, by omega⟩
+    · rcases Send.trySendNext_cases { s.pipe.send with started := true } with h | ⟨_, _, _, h⟩ <;>
+        (rw [h]; simp [hpend0, hd2h0, show s.pipe.send.h2hIssued = 0 by omega,
+          show s.pipe.send.pooled = 0 by omega, show s.pipe.send.woken = 0 by omega])
+  exact syncMgr_preserves_send hs (fun hd => by simp [hd] at hd0)
+    (fun _ => hloop0) (fun h => by rw [hloop0] at h; rcases h with h | h <;> cases h)
+    (fun _ => hloop0) (fun h => by dsimp [syncPipe] at h; omega)
+    (fun _ => by dsimp [syncPipe]; simp [hloop0, hf2, hf3])
+    (fun u => by
+      unfold sendOwnsSlot sendLoopOwnsSlot sendPipeOwnsSlot; dsimp [syncPipe]
+      simp [hf2, hf3, hf4, hf5, hf6, hd2h0, hloop0, hpend0,
+        show s.pipe.send.h2hIssued = 0 by omega, show s.pipe.send.pooled = 0 by omega,
+        show s.pipe.send.woken = 0 by omega]) rfl
+
+private theorem step_send_d2hBegin {s s' : BoundedPipeline}
+    (hs : SendSideInv s) (hst : pipeStep s (.send .d2hBegin) = some s') : SendSideInv s' := by
+  simp only [pipeStep, sendD2hBegin] at hst; split at hst <;> try cases hst
+  rename_i hloop_l; obtain ⟨hst_t, hpend_f, _⟩ := hs.loopActive (Or.inr hloop_l)
+  split at hst
+  · simp only [Pipeline.step, Pipeline.sendStep, Send.step, Send.cancel,
+               Option.map_eq_some_iff, Option.some.injEq] at hst
+    rcases hst with ⟨_, ⟨_, rfl, rfl⟩, rfl⟩
+    exact releaseSync_preserves_send hs rfl
+      (fun hnd => by
+        cases hd : s.pipe.send.life.done
+        · rfl
+        · have := Lifecycle.finishOnceLocked_done_mono false hd; simp [Send.finish, this] at hnd)
+      (fun h => by simp [Send.finish, hst_t] at h) (fun h => by rcases h with h | h <;> cases h)
+      (fun h => by simp [Send.finish, hpend_f] at h) (fun _ => rfl)
+      (fun hz => ⟨nofun, hpend_f, (hs.zeroSlots hz).2.2⟩)
+      (by simp [sendOwnsSlot, sendLoopOwnsSlot, sendPipeOwnsSlot, Send.finish, hpend_f])
+      (fun u hu => by simp [sendOwnsSlot, sendLoopOwnsSlot, sendPipeOwnsSlot, Send.finish, hu, hloop_l, hpend_f])
+  · simp only [Pipeline.step, Pipeline.sendStep, Send.step, Send.d2hBegin, Option.map_eq_some_iff] at hst
+    rcases hst with ⟨_, ⟨_, hsnd, rfl⟩, rfl⟩; split at hsnd <;> try cases hsnd
+    rcases Option.map_eq_some_iff.mp hsnd with ⟨_, hlf, rfl⟩
+    obtain ⟨hd_f, hdr_f, rfl⟩ := beginOp_eq hlf
+    exact syncMgr_preserves_send hs id
+      (fun h => by simp [hst_t] at h) (fun h => by rcases h with h | h <;> cases h)
+      (fun _ => rfl) (fun hw => by have := hs.wokenLoop hw; simp [hloop_l] at this)
+      (fun hz => absurd hloop_l (hs.zeroSlots hz).1)
+      (fun u => by simp [sendOwnsSlot, sendLoopOwnsSlot, sendPipeOwnsSlot, hloop_l])
+      (StagingLayerManager.sync_of_active _ hdr_f hd_f).symm
+
+private theorem step_send_d2hIssue {s s' : BoundedPipeline} {ok : Bool}
+    (hp : Pipeline.Inv s.pipe) (hs : SendSideInv s)
+    (hst : pipeStep s (.send (.d2hIssue ok)) = some s') : SendSideInv s' := by
+  have hacc := hp.send.accounted; unfold Send.Accounted at hacc
+  have hpc := hp.send.pull_claimed; unfold Send.PullClaimed at hpc
+  simp only [pipeStep, sendD2hIssue, Pipeline.step, Pipeline.sendStep,
+             Send.step, Send.d2hIssue, Option.map_eq_some_iff] at hst
+  rcases hst with ⟨_, ⟨snd, hsnd, rfl⟩, hpost⟩; split at hsnd <;> try cases hsnd
+  have hpend_t : s.pipe.send.d2hPending = true := by cases h : s.pipe.send.d2hPending <;> simp_all
+  have hloop_n := hs.pendingLoop hpend_t
+  have hst_t := hpc.2 (Or.inl hpend_t)
+  have hd_f := not_done_of_inFlight_pos hp.send.life (by simp [hpend_t] at hacc; omega)
+  have hwok_le : s.pipe.send.woken ≤ s.pipe.send.d2hIssued := by
+    if hltW : s.pipe.send.d2hIssued < s.pipe.send.woken then
+      have := hs.wokenLoop hltW; simp [hloop_n] at this
+    else omega
+  have hnoZero : ∀ {P : Prop}, s.sendMgr.numSlots = 0 → P := fun hz => by
+    have := (hs.zeroSlots hz).2.1; simp [hpend_t] at this
+  cases ok with
+  | true =>
+    simp only [↓reduceIte, Option.some.injEq] at hsnd hpost; subst hsnd hpost
+    refine syncMgr_preserves_send hs id
+      (fun h => by simp [hst_t] at h) (fun h => by rw [hloop_n] at h; rcases h with h | h <;> cases h)
+      (fun h => by simp at h) (fun hw => by simp at hw; omega) (fun hz => hnoZero hz) (fun u => ?_)
+    unfold sendOwnsSlot sendLoopOwnsSlot sendPipeOwnsSlot; simp only [hloop_n, hpend_t]
+    by_cases hu : u = s.pipe.send.d2hIssued
+    · subst hu; exact ⟨fun _ => Or.inl ⟨rfl, Or.inr trivial⟩,
+        fun _ => Or.inr ⟨by omega, Or.inr (Or.inr hwok_le)⟩⟩
+    · simp [hu, show u < s.pipe.send.d2hIssued + 1 ↔ u < s.pipe.send.d2hIssued by omega]
+  | false =>
+    simp only [Bool.false_eq_true, ↓reduceIte, Option.some.injEq] at hsnd hpost; subst hsnd hpost
+    exact releaseSync_preserves_send hs rfl (fun _ => hd_f)
+      (fun h => by simp [Send.finish, hst_t] at h) (fun h => by rcases h with h | h <;> cases h)
+      (fun h => by simp [Send.finish] at h) (fun _ => rfl) (fun hz => hnoZero hz)
+      (by simp [sendOwnsSlot, sendLoopOwnsSlot, sendPipeOwnsSlot, Send.finish])
+      (fun u hu => by simp [sendOwnsSlot, sendLoopOwnsSlot, sendPipeOwnsSlot, Send.finish, hu, hloop_n, hpend_t])
+
+private theorem step_send_wake {s s' : BoundedPipeline} {ok : Bool}
+    (hp : Pipeline.Inv s.pipe) (hs : SendSideInv s)
+    (hst : pipeStep s (.send (.wake ok)) = some s') : SendSideInv s' := by
+  have hc := hp.send.chain
+  have hcnt := hp.send.counters; unfold Send.CountersOrdered at hcnt
+  have hacc := hp.send.accounted; unfold Send.Accounted at hacc
+  simp only [pipeStep, sendWake] at hst; split at hst <;> try cases hst
+  rename_i hgW; rcases Option.map_eq_some_iff.mp hst with ⟨p, hp0, hpost⟩
+  simp only [Pipeline.step, Pipeline.sendStep] at hp0; split at hp0 <;> try cases hp0
+  rcases Option.map_eq_some_iff.mp hp0 with ⟨snd, hsnd, rfl⟩
+  simp only [Send.step, Send.wake] at hsnd; split at hsnd <;> try cases hsnd
+  have hp0_eq : s.pipe.send.pooled = 0 := by have := hc.chain_le; omega
+  have hwh : s.pipe.send.woken = s.pipe.send.h2hIssued := by
+    have := hc.woken_bounds
+    if heq : s.pipe.send.woken = s.pipe.send.h2hIssued + 1 then
+      have := (hc.woken_ahead heq).1; omega
+    else omega
+  have hd_f := not_done_of_inFlight_pos hp.send.life (by omega)
+  let l := s.pipe.send.woken
+  have hwok_post : s.pipe.send.d2hIssued < l + 1 → s.sendLoop = .exited := fun _ => by
+    rcases hgW with hrdL | ⟨hex, _, _, _, _⟩
+    · have := hp.d2hReady_lt l hrdL; omega
+    · exact hex
+  by_cases hbr : ok = false ∨ s.pipe.send.life.draining = true
+  · simp only [hbr, ↓reduceIte] at hpost; subst hpost
+    have ⟨hf1, hf2, hf3, hf4, hf5, hf6⟩ :
+        snd.started = s.pipe.send.started ∧ snd.d2hPending = s.pipe.send.d2hPending ∧
+        snd.d2hIssued = s.pipe.send.d2hIssued ∧ snd.h2hIssued = s.pipe.send.h2hIssued ∧
+        snd.pooled = 0 ∧ snd.woken = l + 1 := by
+      rcases hbr with rfl | hdr_t
+      · simp only [↓reduceIte, Option.some.injEq] at hsnd; subst hsnd; simp [Send.finish, hp0_eq, l]
+      · cases ok <;> simp [hdr_t] at hsnd <;> subst hsnd <;> simp [Send.finish, hp0_eq, l]
+    refine releaseSync_preserves_send hs rfl (fun _ => hd_f)
+      (hf1 ▸ hs.loopBeforeStart) (by rw [hf1, hf2, hf3]; exact hs.loopActive)
+      (hf2 ▸ hs.pendingLoop) (by rw [hf3, hf6]; exact hwok_post)
+      (by dsimp only; rw [hf2, hf3]; exact hs.zeroSlots) ?_
+      (fun u hu => by
+        unfold sendOwnsSlot sendLoopOwnsSlot sendPipeOwnsSlot
+        rw [hf2, hf3, hf4, hf5, hf6, hp0_eq]
+        simp [l, show s.pipe.send.woken + 1 ≤ u ↔ s.pipe.send.woken ≤ u by omega])
+    unfold sendOwnsSlot sendLoopOwnsSlot sendPipeOwnsSlot; rw [hf2, hf3, hf4, hf5, hf6]
+    rintro (⟨_, hlp⟩ | ⟨_, ⟨_, _⟩ | ⟨_, hp1⟩ | _⟩)
+    · rcases hgW with hrdL | ⟨hex, _, _, hpf, _⟩
+      · have := hp.d2hReady_lt l hrdL; omega
+      · rw [hex, hpf] at hlp; rcases hlp with h | h <;> cases h
+    · omega
+    · cases hp1
+    · omega
+  · have hok_t : ok = true := by cases ok <;> simp_all
+    have hdr_f : s.pipe.send.life.draining = false := by cases h : s.pipe.send.life.draining <;> simp_all
+    simp [hok_t, hdr_f] at hsnd; subst hsnd; simp only [hbr, ↓reduceIte] at hpost; subst hpost
+    have hl_lt_d2h : l < s.pipe.send.d2hIssued :=
+      hgW.elim (hp.d2hReady_lt l) fun ⟨_, hok_f, _, _, _⟩ => by simp [hok_t] at hok_f
+    refine syncMgr_preserves_send hs id
+      hs.loopBeforeStart hs.loopActive hs.pendingLoop (by simpa using hwok_post) hs.zeroSlots (fun u => ?_)
+    unfold sendOwnsSlot sendLoopOwnsSlot sendPipeOwnsSlot; simp only [hp0_eq, Nat.zero_add, hwh]
+    by_cases hu : u = s.pipe.send.h2hIssued
+    · subst hu; exact ⟨fun _ => Or.inr ⟨hwh ▸ hl_lt_d2h, Or.inr (Or.inr (Nat.le_refl _))⟩,
+        fun _ => Or.inr ⟨hwh ▸ hl_lt_d2h, Or.inr (Or.inl ⟨rfl, trivial⟩)⟩⟩
+    · simp [hu, show s.pipe.send.h2hIssued + 1 ≤ u ↔ s.pipe.send.h2hIssued ≤ u by omega]
+
+private theorem step_send_h2hIssue {s s' : BoundedPipeline}
+    (hp : Pipeline.Inv s.pipe) (hs : SendSideInv s)
+    (hst : pipeStep s (.send .h2hIssue) = some s') : SendSideInv s' := by
+  have hc := hp.send.chain
+  have hcnt := hp.send.counters; unfold Send.CountersOrdered at hcnt
+  simp only [pipeStep, sendH2hIssue, Pipeline.step, Pipeline.sendStep, Send.step,
+             Send.h2hIssue, Option.map_eq_some_iff] at hst
+  rcases hst with ⟨_, ⟨snd, hsnd, rfl⟩, hpost⟩; split at hsnd <;> try cases hsnd
+  have hp1 : s.pipe.send.pooled = 1 := by have := hc.chain_le; omega
+  obtain ⟨hwh, hlt_d2h⟩ := hc.pooled_state hp1
+  obtain ⟨hd_f, slot, hlk, hslt⟩ := send_h2hIssue_slot hp hs hp1
+  let l := s.pipe.send.h2hIssued
+  cases hdr_b : s.pipe.send.life.draining with
+  | true =>
+    simp only [show s.pipe.send.life.beginOp = none by simp [Lifecycle.beginOp, hdr_b],
+               Option.some.injEq] at hsnd; subst hsnd
+    simp only [hdr_b, ↓reduceIte] at hpost; subst hpost
+    exact releaseSync_preserves_send hs rfl (fun _ => hd_f)
+      (by simpa using hs.loopBeforeStart) (by simpa using hs.loopActive)
+      (by simpa using hs.pendingLoop) (by simpa using hs.wokenLoop) (by simpa using hs.zeroSlots)
+      (by simp [sendOwnsSlot, sendLoopOwnsSlot, sendPipeOwnsSlot, hp1, hwh]; omega)
+      (fun u hu => by simp [sendOwnsSlot, sendLoopOwnsSlot, sendPipeOwnsSlot, hu, hp1])
+  | false =>
+    simp only [show s.pipe.send.life.beginOp =
+        some { s.pipe.send.life with inFlight := s.pipe.send.life.inFlight + 1 } by
+      simp [Lifecycle.beginOp, hd_f, hdr_b], Option.some.injEq] at hsnd; subst hsnd
+    simp only [hdr_b, Bool.false_eq_true, ↓reduceIte, withSlot_eq hlk hslt] at hpost; subst hpost
+    have hret_f : s.pipe.h2hRetiredL[l]? = some false := by
+      have hlen : l < s.pipe.h2hRetiredL.length := by have := hp.len_h2hRetiredL; have := hp.n_send; omega
+      have heq := List.getElem?_eq_getElem hlen
+      cases hb : s.pipe.h2hRetiredL[l]
+      · rw [heq, hb]
+      · rw [hb] at heq; have := hp.h2hRetired_lt l heq; omega
+    refine syncMgr_preserves_send hs id
+      hs.loopBeforeStart hs.loopActive hs.pendingLoop hs.wokenLoop hs.zeroSlots (fun u => ?_)
+      (by simp [StagingLayerManager.sync, hd_f])
+    unfold sendOwnsSlot sendLoopOwnsSlot sendPipeOwnsSlot; simp only [hp1, Nat.sub_self]
+    by_cases hu : u = s.pipe.send.h2hIssued
+    · subst hu; exact ⟨fun _ => Or.inr ⟨hlt_d2h, Or.inr (Or.inl ⟨rfl, trivial⟩)⟩,
+        fun _ => Or.inr ⟨hlt_d2h, Or.inl ⟨by omega, hret_f⟩⟩⟩
+    · simp [hu, show u < s.pipe.send.h2hIssued + 1 ↔ u < s.pipe.send.h2hIssued by omega]
+
+private theorem step_send_d2hReady {s s' : BoundedPipeline} {l : Nat}
+    (hp : Pipeline.Inv s.pipe) (hs : SendSideInv s)
+    (hst : pipeStep s (.d2hReady l) = some s') : SendSideInv s' := by
+  have hcnt := hp.send.counters; unfold Send.CountersOrdered at hcnt
+  simp only [pipeStep, d2hReady, Pipeline.step, Pipeline.d2hReady, Option.map_eq_some_iff] at hst
+  rcases hst with ⟨p, hp0, hpost⟩; split at hp0 <;> try cases hp0
+  rename_i hg; rcases hg with ⟨hlt, hrd_f⟩
+  rcases Option.map_eq_some_iff.mp hp0 with ⟨snd, hsnd, rfl⟩
+  obtain ⟨_, rfl⟩ := Send.d2hReady_spec hsnd
+  obtain ⟨hd_f, slot, hlk, hslt⟩ := send_d2hReady_slot hp hs hlt hrd_f
+  rw [withSlot_eq hlk hslt] at hpost; subst hpost
+  have hrec_f : s.pipe.reclaimed = false := by
+    cases hr : s.pipe.reclaimed with
+    | false => rfl
+    | true => have := hp.reclaimed_done hr; rw [hd_f] at this; cases this
+  rw [show s.pipe.prefillHbm.getD l .junk = .kv l from by
+    rw [hp.phbm_good hrec_f]; exact Pipeline.good_getD (by have := hp.n_send; omega)]
+  refine ⟨hs.pool.setSlot _ (fun _ _ => Iff.rfl),
+    hs.loopBeforeStart, hs.loopActive, hs.pendingLoop, hs.wokenLoop, hs.zeroSlots,
+    fun _ u slot' hrd' hlk' => ?_⟩
+  rcases mem_of_set_true hrd' with rfl | hold
+  · rw [hlk] at hlk'; cases Option.some.inj hlk'; exact List.getElem?_set_self hslt
+  · have hne_u : u ≠ l := fun heq => by subst heq; rw [hrd_f] at hold; cases hold
+    rw [List.getElem?_set_ne (Ne.symm fun heq : slot' = slot =>
+      hne_u (StagingLayerManager.lookup_injective hs.mgrInv hlk' (heq ▸ hlk)))]
+    exact hs.slotsGood hd_f u slot' hold hlk'
+
+private theorem step_send_h2hDone {s s' : BoundedPipeline} {l : Nat} {ok : Bool}
+    (hp : Pipeline.Inv s.pipe) (hs : SendSideInv s)
+    (hst : pipeStep s (.h2hDone l ok) = some s') : SendSideInv s' := by
+  have hc := hp.send.chain
+  have hcnt := hp.send.counters; unfold Send.CountersOrdered at hcnt
+  simp only [pipeStep, h2hDone, Pipeline.step, Pipeline.h2hDone, Option.map_eq_some_iff] at hst
+  rcases hst with ⟨p, hp0, hpost⟩; split at hp0 <;> try cases hp0
+  rename_i hg; rcases hg with ⟨hlt_h2h, hret_f⟩
+  obtain ⟨hd_f, slot, hlk, hslt, _⟩ := send_h2hDone_slot hp hs hlt_h2h hret_f
+  rcases Option.map_eq_some_iff.mp hp0 with ⟨snd, hsnd, hp_eq⟩
+  obtain ⟨hf1, hf2, hf3, hf4, hf5, hf6⟩ := Send.step_lease_counters hsnd nofun nofun nofun nofun nofun
+  have ⟨hsp, hsm, hss, hsl, hps, hpn, hpd, hpr⟩ :
+      s'.pipe = p ∧ s'.sendMgr = releaseSync s.pipe.send.life p.send.life l s.sendMgr ∧
+      s'.prefillSlots = s.prefillSlots ∧ s'.sendLoop = s.sendLoop ∧
+      p.send = snd ∧ p.numLayers = s.pipe.numLayers ∧
+      p.d2hReadyL = s.pipe.d2hReadyL ∧ p.h2hRetiredL = s.pipe.h2hRetiredL.set l true := by
+    cases ok <;> simp only [↓reduceIte, Bool.false_eq_true, withSlot_eq hlk hslt] at hp_eq hpost <;>
+      subst hp_eq hpost <;> exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+  have hwb := hc.woken_bounds
+  have hlen_ret : l < s.pipe.h2hRetiredL.length := by have := hp.len_h2hRetiredL; have := hp.n_send; omega
+  refine releaseSync_preserves_send hs (by rw [hsp, hsm]) (fun _ => hd_f)
+    (by rw [hsp, hps, hf1, hsl]; exact hs.loopBeforeStart)
+    (by rw [hsl, hsp, hps, hf1, hf2, hf3, hpn]; exact hs.loopActive)
+    (by rw [hsp, hps, hf2, hsl]; exact hs.pendingLoop)
+    (by rw [hsp, hps, hf3, hf6, hsl]; exact hs.wokenLoop)
+    (by rw [hsl, hsp, hps, hf2, hf3]; exact hs.zeroSlots) ?_
+    (fun u hu => by
+      unfold sendOwnsSlot sendLoopOwnsSlot sendPipeOwnsSlot
+      rw [hsp, hps, hf2, hf3, hf4, hf5, hf6, hsl, hpr, List.getElem?_set_ne (Ne.symm hu)])
+    hss (by rw [hsp, hpd])
+  unfold sendOwnsSlot sendLoopOwnsSlot sendPipeOwnsSlot
+  rw [hsp, hps, hf2, hf3, hf4, hf5, hf6, hsl, hpr, List.getElem?_set_self hlen_ret]
+  rintro (⟨_, _⟩ | ⟨_, ⟨_, hf⟩ | ⟨_, _⟩ | _⟩) <;> first | omega | cases hf
+
 /-- Every `BoundedPipeline` step preserves `SendSideInv`. -/
 theorem step_sendSideInv {s s' : BoundedPipeline} {e : Ev}
     (hp : Pipeline.Inv s.pipe) (hs : SendSideInv s) (hst : step s e = some s') :
     SendSideInv s' := by
-  have hc := hp.send.chain
-  have hcnt := hp.send.counters; unfold Send.CountersOrdered at hcnt
-  have hacc := hp.send.accounted; unfold Send.Accounted at hacc
-  have hpc := hp.send.pull_claimed; unfold Send.PullClaimed at hpc
   cases e with
   | sendAcquireBegin =>
     simp only [step, sendAcquireBegin] at hst; split at hst <;> try cases hst
@@ -271,250 +537,19 @@ theorem step_sendSideInv {s s' : BoundedPipeline} {e : Ev}
     cases pe with
     | send se =>
       cases se with
-      | start =>
-        simp only [pipeStep, syncPipe, Pipeline.step, Pipeline.sendStep, Send.step,
-                   Send.start, Option.map_eq_some_iff] at hst
-        rcases hst with ⟨_, ⟨snd, hsnd, rfl⟩, rfl⟩; split at hsnd <;> try cases hsnd
-        have hst0 : s.pipe.send.started = false := by cases h : s.pipe.send.started <;> simp_all
-        have hloop0 := hs.loopBeforeStart hst0
-        have hd2h0 : s.pipe.send.d2hIssued = 0 := by
-          cases k : s.pipe.send.d2hIssued
-          · rfl
-          · exact absurd (hpc.2 (Or.inr (by omega))) (by simp [hst0])
-        have hpend0 : s.pipe.send.d2hPending = false := by
-          cases h : s.pipe.send.d2hPending
-          · rfl
-          · exact absurd (hpc.2 (Or.inl h)) (by simp [hst0])
-        have hq0 : s.pipe.send.queued = 0 := by
-          cases h : s.pipe.send.queued
-          · rfl
-          · exact absurd (hp.send.queued_started (by omega)) (by simp [hst0])
-        have hd0 : s.pipe.send.life.done = false := by cases h : s.pipe.send.life.done <;> simp_all
-        have ⟨hf2, hf3, hf4, hf5, hf6⟩ : snd.d2hPending = false ∧ snd.d2hIssued = 0 ∧
-            snd.h2hIssued = 0 ∧ snd.pooled = 0 ∧ snd.woken = 0 := by
-          split at hsnd <;> simp only [Option.some.injEq] at hsnd <;> subst hsnd
-          · dsimp [Send.finish]; exact ⟨hpend0, hd2h0, by omega, by omega, by omega⟩
-          · rcases Send.trySendNext_cases { s.pipe.send with started := true } with h | ⟨_, _, _, h⟩ <;>
-              (rw [h]; simp [hpend0, hd2h0, show s.pipe.send.h2hIssued = 0 by omega,
-                show s.pipe.send.pooled = 0 by omega, show s.pipe.send.woken = 0 by omega])
-        exact syncMgr_preserves_send hs (fun hd => by simp [hd] at hd0)
-          (fun _ => hloop0) (fun h => by rw [hloop0] at h; rcases h with h | h <;> cases h)
-          (fun _ => hloop0) (fun h => by dsimp [syncPipe] at h; omega)
-          (fun _ => by dsimp [syncPipe]; simp [hloop0, hf2, hf3])
-          (fun u => by
-            unfold sendOwnsSlot sendLoopOwnsSlot sendPipeOwnsSlot; dsimp [syncPipe]
-            simp [hf2, hf3, hf4, hf5, hf6, hd2h0, hloop0, hpend0,
-              show s.pipe.send.h2hIssued = 0 by omega, show s.pipe.send.pooled = 0 by omega,
-              show s.pipe.send.woken = 0 by omega]) rfl
-      | d2hBegin =>
-        simp only [pipeStep, sendD2hBegin] at hst; split at hst <;> try cases hst
-        rename_i hloop_l; obtain ⟨hst_t, hpend_f, _⟩ := hs.loopActive (Or.inr hloop_l)
-        split at hst
-        · simp only [Pipeline.step, Pipeline.sendStep, Send.step, Send.cancel,
-                     Option.map_eq_some_iff, Option.some.injEq] at hst
-          rcases hst with ⟨_, ⟨_, rfl, rfl⟩, rfl⟩
-          exact releaseSync_preserves_send hs rfl
-            (fun hnd => by
-              cases hd : s.pipe.send.life.done
-              · rfl
-              · have := Lifecycle.finishOnceLocked_done_mono false hd; simp [Send.finish, this] at hnd)
-            (fun h => by simp [Send.finish, hst_t] at h) (fun h => by rcases h with h | h <;> cases h)
-            (fun h => by simp [Send.finish, hpend_f] at h) (fun _ => rfl)
-            (fun hz => ⟨nofun, hpend_f, (hs.zeroSlots hz).2.2⟩)
-            (by simp [sendOwnsSlot, sendLoopOwnsSlot, sendPipeOwnsSlot, Send.finish, hpend_f])
-            (fun u hu => by simp [sendOwnsSlot, sendLoopOwnsSlot, sendPipeOwnsSlot, Send.finish, hu, hloop_l, hpend_f])
-        · simp only [Pipeline.step, Pipeline.sendStep, Send.step, Send.d2hBegin, Option.map_eq_some_iff] at hst
-          rcases hst with ⟨_, ⟨_, hsnd, rfl⟩, rfl⟩; split at hsnd <;> try cases hsnd
-          rcases Option.map_eq_some_iff.mp hsnd with ⟨_, hlf, rfl⟩
-          obtain ⟨hd_f, hdr_f, rfl⟩ := beginOp_eq hlf
-          exact syncMgr_preserves_send hs id
-            (fun h => by simp [hst_t] at h) (fun h => by rcases h with h | h <;> cases h)
-            (fun _ => rfl) (fun hw => by have := hs.wokenLoop hw; simp [hloop_l] at this)
-            (fun hz => absurd hloop_l (hs.zeroSlots hz).1)
-            (fun u => by simp [sendOwnsSlot, sendLoopOwnsSlot, sendPipeOwnsSlot, hloop_l])
-            (StagingLayerManager.sync_of_active _ hdr_f hd_f).symm
-      | d2hIssue ok =>
-        simp only [pipeStep, sendD2hIssue, Pipeline.step, Pipeline.sendStep,
-                   Send.step, Send.d2hIssue, Option.map_eq_some_iff] at hst
-        rcases hst with ⟨_, ⟨snd, hsnd, rfl⟩, hpost⟩; split at hsnd <;> try cases hsnd
-        have hpend_t : s.pipe.send.d2hPending = true := by cases h : s.pipe.send.d2hPending <;> simp_all
-        have hloop_n := hs.pendingLoop hpend_t
-        have hst_t := hpc.2 (Or.inl hpend_t)
-        have hd_f := not_done_of_inFlight_pos hp.send.life (by simp [hpend_t] at hacc; omega)
-        have hwok_le : s.pipe.send.woken ≤ s.pipe.send.d2hIssued := by
-          if hltW : s.pipe.send.d2hIssued < s.pipe.send.woken then
-            have := hs.wokenLoop hltW; simp [hloop_n] at this
-          else omega
-        have hnoZero : ∀ {P : Prop}, s.sendMgr.numSlots = 0 → P := fun hz => by
-          have := (hs.zeroSlots hz).2.1; simp [hpend_t] at this
-        cases ok with
-        | true =>
-          simp only [↓reduceIte, Option.some.injEq] at hsnd hpost; subst hsnd hpost
-          refine syncMgr_preserves_send hs id
-            (fun h => by simp [hst_t] at h) (fun h => by rw [hloop_n] at h; rcases h with h | h <;> cases h)
-            (fun h => by simp at h) (fun hw => by simp at hw; omega) (fun hz => hnoZero hz) (fun u => ?_)
-          unfold sendOwnsSlot sendLoopOwnsSlot sendPipeOwnsSlot; simp only [hloop_n, hpend_t]
-          by_cases hu : u = s.pipe.send.d2hIssued
-          · subst hu; exact ⟨fun _ => Or.inl ⟨rfl, Or.inr trivial⟩,
-              fun _ => Or.inr ⟨by omega, Or.inr (Or.inr hwok_le)⟩⟩
-          · simp [hu, show u < s.pipe.send.d2hIssued + 1 ↔ u < s.pipe.send.d2hIssued by omega]
-        | false =>
-          simp only [Bool.false_eq_true, ↓reduceIte, Option.some.injEq] at hsnd hpost; subst hsnd hpost
-          exact releaseSync_preserves_send hs rfl (fun _ => hd_f)
-            (fun h => by simp [Send.finish, hst_t] at h) (fun h => by rcases h with h | h <;> cases h)
-            (fun h => by simp [Send.finish] at h) (fun _ => rfl) (fun hz => hnoZero hz)
-            (by simp [sendOwnsSlot, sendLoopOwnsSlot, sendPipeOwnsSlot, Send.finish])
-            (fun u hu => by simp [sendOwnsSlot, sendLoopOwnsSlot, sendPipeOwnsSlot, Send.finish, hu, hloop_n, hpend_t])
-      | wake ok =>
-        simp only [pipeStep, sendWake] at hst; split at hst <;> try cases hst
-        rename_i hgW; rcases Option.map_eq_some_iff.mp hst with ⟨p, hp0, hpost⟩
-        simp only [Pipeline.step, Pipeline.sendStep] at hp0; split at hp0 <;> try cases hp0
-        rcases Option.map_eq_some_iff.mp hp0 with ⟨snd, hsnd, rfl⟩
-        simp only [Send.step, Send.wake] at hsnd; split at hsnd <;> try cases hsnd
-        have hp0_eq : s.pipe.send.pooled = 0 := by have := hc.chain_le; omega
-        have hwh : s.pipe.send.woken = s.pipe.send.h2hIssued := by
-          have := hc.woken_bounds
-          if heq : s.pipe.send.woken = s.pipe.send.h2hIssued + 1 then
-            have := (hc.woken_ahead heq).1; omega
-          else omega
-        have hd_f := not_done_of_inFlight_pos hp.send.life (by omega)
-        let l := s.pipe.send.woken
-        have hwok_post : s.pipe.send.d2hIssued < l + 1 → s.sendLoop = .exited := fun _ => by
-          rcases hgW with hrdL | ⟨hex, _, _, _, _⟩
-          · have := hp.d2hReady_lt l hrdL; omega
-          · exact hex
-        by_cases hbr : ok = false ∨ s.pipe.send.life.draining = true
-        · simp only [hbr, ↓reduceIte] at hpost; subst hpost
-          have ⟨hf1, hf2, hf3, hf4, hf5, hf6⟩ :
-              snd.started = s.pipe.send.started ∧ snd.d2hPending = s.pipe.send.d2hPending ∧
-              snd.d2hIssued = s.pipe.send.d2hIssued ∧ snd.h2hIssued = s.pipe.send.h2hIssued ∧
-              snd.pooled = 0 ∧ snd.woken = l + 1 := by
-            rcases hbr with rfl | hdr_t
-            · simp only [↓reduceIte, Option.some.injEq] at hsnd; subst hsnd; simp [Send.finish, hp0_eq, l]
-            · cases ok <;> simp [hdr_t] at hsnd <;> subst hsnd <;> simp [Send.finish, hp0_eq, l]
-          refine releaseSync_preserves_send hs rfl (fun _ => hd_f)
-            (hf1 ▸ hs.loopBeforeStart) (by rw [hf1, hf2, hf3]; exact hs.loopActive)
-            (hf2 ▸ hs.pendingLoop) (by rw [hf3, hf6]; exact hwok_post)
-            (by dsimp only; rw [hf2, hf3]; exact hs.zeroSlots) ?_
-            (fun u hu => by
-              unfold sendOwnsSlot sendLoopOwnsSlot sendPipeOwnsSlot
-              rw [hf2, hf3, hf4, hf5, hf6, hp0_eq]
-              simp [l, show s.pipe.send.woken + 1 ≤ u ↔ s.pipe.send.woken ≤ u by omega])
-          unfold sendOwnsSlot sendLoopOwnsSlot sendPipeOwnsSlot; rw [hf2, hf3, hf4, hf5, hf6]
-          rintro (⟨_, hlp⟩ | ⟨_, ⟨_, _⟩ | ⟨_, hp1⟩ | _⟩)
-          · rcases hgW with hrdL | ⟨hex, _, _, hpf, _⟩
-            · have := hp.d2hReady_lt l hrdL; omega
-            · rw [hex, hpf] at hlp; rcases hlp with h | h <;> cases h
-          · omega
-          · cases hp1
-          · omega
-        · have hok_t : ok = true := by cases ok <;> simp_all
-          have hdr_f : s.pipe.send.life.draining = false := by cases h : s.pipe.send.life.draining <;> simp_all
-          simp [hok_t, hdr_f] at hsnd; subst hsnd; simp only [hbr, ↓reduceIte] at hpost; subst hpost
-          have hl_lt_d2h : l < s.pipe.send.d2hIssued :=
-            hgW.elim (hp.d2hReady_lt l) fun ⟨_, hok_f, _, _, _⟩ => by simp [hok_t] at hok_f
-          refine syncMgr_preserves_send hs id
-            hs.loopBeforeStart hs.loopActive hs.pendingLoop (by simpa using hwok_post) hs.zeroSlots (fun u => ?_)
-          unfold sendOwnsSlot sendLoopOwnsSlot sendPipeOwnsSlot; simp only [hp0_eq, Nat.zero_add, hwh]
-          by_cases hu : u = s.pipe.send.h2hIssued
-          · subst hu; exact ⟨fun _ => Or.inr ⟨hwh ▸ hl_lt_d2h, Or.inr (Or.inr (Nat.le_refl _))⟩,
-              fun _ => Or.inr ⟨hwh ▸ hl_lt_d2h, Or.inr (Or.inl ⟨rfl, trivial⟩)⟩⟩
-          · simp [hu, show s.pipe.send.h2hIssued + 1 ≤ u ↔ s.pipe.send.h2hIssued ≤ u by omega]
-      | h2hIssue =>
-        simp only [pipeStep, sendH2hIssue, Pipeline.step, Pipeline.sendStep, Send.step,
-                   Send.h2hIssue, Option.map_eq_some_iff] at hst
-        rcases hst with ⟨_, ⟨snd, hsnd, rfl⟩, hpost⟩; split at hsnd <;> try cases hsnd
-        have hp1 : s.pipe.send.pooled = 1 := by have := hc.chain_le; omega
-        obtain ⟨hwh, hlt_d2h⟩ := hc.pooled_state hp1
-        obtain ⟨hd_f, slot, hlk, hslt⟩ := send_h2hIssue_slot hp hs hp1
-        let l := s.pipe.send.h2hIssued
-        cases hdr_b : s.pipe.send.life.draining with
-        | true =>
-          simp only [show s.pipe.send.life.beginOp = none by simp [Lifecycle.beginOp, hdr_b],
-                     Option.some.injEq] at hsnd; subst hsnd
-          simp only [hdr_b, ↓reduceIte] at hpost; subst hpost
-          exact releaseSync_preserves_send hs rfl (fun _ => hd_f)
-            (by simpa using hs.loopBeforeStart) (by simpa using hs.loopActive)
-            (by simpa using hs.pendingLoop) (by simpa using hs.wokenLoop) (by simpa using hs.zeroSlots)
-            (by simp [sendOwnsSlot, sendLoopOwnsSlot, sendPipeOwnsSlot, hp1, hwh]; omega)
-            (fun u hu => by simp [sendOwnsSlot, sendLoopOwnsSlot, sendPipeOwnsSlot, hu, hp1])
-        | false =>
-          simp only [show s.pipe.send.life.beginOp =
-              some { s.pipe.send.life with inFlight := s.pipe.send.life.inFlight + 1 } by
-            simp [Lifecycle.beginOp, hd_f, hdr_b], Option.some.injEq] at hsnd; subst hsnd
-          simp only [hdr_b, Bool.false_eq_true, ↓reduceIte, withSlot_eq hlk hslt] at hpost; subst hpost
-          have hret_f : s.pipe.h2hRetiredL[l]? = some false := by
-            have hlen : l < s.pipe.h2hRetiredL.length := by have := hp.len_h2hRetiredL; have := hp.n_send; omega
-            have heq := List.getElem?_eq_getElem hlen
-            cases hb : s.pipe.h2hRetiredL[l]
-            · rw [heq, hb]
-            · rw [hb] at heq; have := hp.h2hRetired_lt l heq; omega
-          refine syncMgr_preserves_send hs id
-            hs.loopBeforeStart hs.loopActive hs.pendingLoop hs.wokenLoop hs.zeroSlots (fun u => ?_)
-            (by simp [StagingLayerManager.sync, hd_f])
-          unfold sendOwnsSlot sendLoopOwnsSlot sendPipeOwnsSlot; simp only [hp1, Nat.sub_self]
-          by_cases hu : u = s.pipe.send.h2hIssued
-          · subst hu; exact ⟨fun _ => Or.inr ⟨hlt_d2h, Or.inr (Or.inl ⟨rfl, trivial⟩)⟩,
-              fun _ => Or.inr ⟨hlt_d2h, Or.inl ⟨by omega, hret_f⟩⟩⟩
-          · simp [hu, show u < s.pipe.send.h2hIssued + 1 ↔ u < s.pipe.send.h2hIssued by omega]
+      | start => exact step_send_start hp hs hst
+      | d2hBegin => exact step_send_d2hBegin hs hst
+      | d2hIssue ok => exact step_send_d2hIssue hp hs hst
+      | wake ok => exact step_send_wake hp hs hst
+      | h2hIssue => exact step_send_h2hIssue hp hs hst
       | d2hReady => simp [pipeStep, Pipeline.step, Pipeline.sendStep] at hst
       | h2hDone _ => simp [pipeStep, Pipeline.step, Pipeline.sendStep] at hst
       | _ =>
         simp only [pipeStep, Pipeline.step, Option.map_eq_some_iff] at hst
         rcases hst with ⟨p, hp0, rfl⟩
         exact passive_send_preserves hs hp0 nofun nofun nofun nofun nofun
-    | d2hReady l =>
-      simp only [pipeStep, d2hReady, Pipeline.step, Pipeline.d2hReady, Option.map_eq_some_iff] at hst
-      rcases hst with ⟨p, hp0, hpost⟩; split at hp0 <;> try cases hp0
-      rename_i hg; rcases hg with ⟨hlt, hrd_f⟩
-      rcases Option.map_eq_some_iff.mp hp0 with ⟨snd, hsnd, rfl⟩
-      obtain ⟨_, rfl⟩ := Send.d2hReady_spec hsnd
-      obtain ⟨hd_f, slot, hlk, hslt⟩ := send_d2hReady_slot hp hs hlt hrd_f
-      rw [withSlot_eq hlk hslt] at hpost; subst hpost
-      have hrec_f : s.pipe.reclaimed = false := by
-        cases hr : s.pipe.reclaimed with
-        | false => rfl
-        | true => have := hp.reclaimed_done hr; rw [hd_f] at this; cases this
-      rw [show s.pipe.prefillHbm.getD l .junk = .kv l from by
-        rw [hp.phbm_good hrec_f]; exact Pipeline.good_getD (by have := hp.n_send; omega)]
-      refine ⟨hs.pool.setSlot _ (fun _ _ => Iff.rfl),
-        hs.loopBeforeStart, hs.loopActive, hs.pendingLoop, hs.wokenLoop, hs.zeroSlots,
-        fun _ u slot' hrd' hlk' => ?_⟩
-      rcases mem_of_set_true hrd' with rfl | hold
-      · rw [hlk] at hlk'; cases Option.some.inj hlk'; exact List.getElem?_set_self hslt
-      · have hne_u : u ≠ l := fun heq => by subst heq; rw [hrd_f] at hold; cases hold
-        rw [List.getElem?_set_ne (Ne.symm fun heq : slot' = slot =>
-          hne_u (StagingLayerManager.lookup_injective hs.mgrInv hlk' (heq ▸ hlk)))]
-        exact hs.slotsGood hd_f u slot' hold hlk'
-    | h2hDone l ok =>
-      simp only [pipeStep, h2hDone, Pipeline.step, Pipeline.h2hDone, Option.map_eq_some_iff] at hst
-      rcases hst with ⟨p, hp0, hpost⟩; split at hp0 <;> try cases hp0
-      rename_i hg; rcases hg with ⟨hlt_h2h, hret_f⟩
-      obtain ⟨hd_f, slot, hlk, hslt, _⟩ := send_h2hDone_slot hp hs hlt_h2h hret_f
-      rcases Option.map_eq_some_iff.mp hp0 with ⟨snd, hsnd, hp_eq⟩
-      obtain ⟨hf1, hf2, hf3, hf4, hf5, hf6⟩ := Send.step_lease_counters hsnd nofun nofun nofun nofun nofun
-      have ⟨hsp, hsm, hss, hsl, hps, hpn, hpd, hpr⟩ :
-          s'.pipe = p ∧ s'.sendMgr = releaseSync s.pipe.send.life p.send.life l s.sendMgr ∧
-          s'.prefillSlots = s.prefillSlots ∧ s'.sendLoop = s.sendLoop ∧
-          p.send = snd ∧ p.numLayers = s.pipe.numLayers ∧
-          p.d2hReadyL = s.pipe.d2hReadyL ∧ p.h2hRetiredL = s.pipe.h2hRetiredL.set l true := by
-        cases ok <;> simp only [↓reduceIte, Bool.false_eq_true, withSlot_eq hlk hslt] at hp_eq hpost <;>
-          subst hp_eq hpost <;> exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
-      have hwb := hc.woken_bounds
-      have hlen_ret : l < s.pipe.h2hRetiredL.length := by have := hp.len_h2hRetiredL; have := hp.n_send; omega
-      refine releaseSync_preserves_send hs (by rw [hsp, hsm]) (fun _ => hd_f)
-        (by rw [hsp, hps, hf1, hsl]; exact hs.loopBeforeStart)
-        (by rw [hsl, hsp, hps, hf1, hf2, hf3, hpn]; exact hs.loopActive)
-        (by rw [hsp, hps, hf2, hsl]; exact hs.pendingLoop)
-        (by rw [hsp, hps, hf3, hf6, hsl]; exact hs.wokenLoop)
-        (by rw [hsl, hsp, hps, hf2, hf3]; exact hs.zeroSlots) ?_
-        (fun u hu => by
-          unfold sendOwnsSlot sendLoopOwnsSlot sendPipeOwnsSlot
-          rw [hsp, hps, hf2, hf3, hf4, hf5, hf6, hsl, hpr, List.getElem?_set_ne (Ne.symm hu)])
-        hss (by rw [hsp, hpd])
-      unfold sendOwnsSlot sendLoopOwnsSlot sendPipeOwnsSlot
-      rw [hsp, hps, hf2, hf3, hf4, hf5, hf6, hsl, hpr, List.getElem?_set_self hlen_ret]
-      rintro (⟨_, _⟩ | ⟨_, ⟨_, hf⟩ | ⟨_, _⟩ | _⟩) <;> first | omega | cases hf
+    | d2hReady l => exact step_send_d2hReady hp hs hst
+    | h2hDone l ok => exact step_send_h2hDone hp hs hst
     | reseatPrefillStaging =>
       simp only [pipeStep, Pipeline.step, Pipeline.reseatPrefillStaging, Option.map_eq_some_iff] at hst
       rcases hst with ⟨_, hp0, rfl⟩; split at hp0 <;> cases hp0

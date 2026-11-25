@@ -306,73 +306,209 @@ theorem step_chainInv {s s' : Send} {e : Ev}
     simp only [step, publish] at hs; split at hs <;> cases hs
     exact chainInv_of_same hc rfl rfl rfl rfl rfl (Nat.le_refl _) id
 
+private abbrev CoreInv (s : Send) : Prop :=
+  s.life.Consistent ∧ Accounted s ∧ s.underflow = false ∧ CountersOrdered s ∧
+  PullClaimed s ∧ (0 < s.queued → s.started = true) ∧
+  (s.d2hIssued < s.woken → s.life.draining = true ∧ s.d2hPending = false) ∧
+  (s.life.statusOk = true → s.life.draining = true → s.h2hOk = s.numLayers) ∧
+  (∀ b, s.published = some b → s.life.done = true) ∧
+  (s.published = some true → s.h2hOk = s.numLayers)
+
+private theorem step_coreInv_wake {s s' : Send} {ok : Bool} (h : Inv s)
+    (hs : step s (.wake ok) = some s') : CoreInv s' := by
+  obtain ⟨hl, hacc, hu, hcnt, hpc, hqs, hwi, hdr, hpd, hpub, _⟩ := h
+  unfold Accounted at hacc; unfold CountersOrdered at hcnt
+  simp only [step, wake] at hs
+  split at hs
+  · rename_i hg
+    obtain ⟨hwk, hres⟩ := hg
+    have hwi' : s.d2hIssued < s.woken + 1 → s.life.draining = true ∧ s.d2hPending = false := by
+      intro hlt
+      rcases hres with hwr | ⟨_, hdr', hp', _⟩
+      · exact hwi (by omega)
+      · exact ⟨hdr', hp'⟩
+    split at hs
+    · cases hs
+      dsimp only [finish]
+      rw [endOp_eq (by simp; omega)]
+      refine ⟨Lifecycle.endOpLocked_consistent (Lifecycle.finishOnceLocked_consistent false hl),
+        ?_, hu, ?_, hpc, hqs, ?_, ?_, ?_, hpub⟩
+      · unfold Accounted; simp; omega
+      · unfold CountersOrdered; simp; omega
+      · intro hlt; simp at hlt
+        exact ⟨by simpa using hl.finishOnceLocked_draining false, (hwi' hlt).2⟩
+      · intro hok _
+        obtain ⟨h1, h2⟩ := hl.finishOnceLocked_false_statusOk (by simpa using hok)
+        exact hdr h1 h2
+      · exact fun b hq =>
+          Lifecycle.endOpLocked_done_mono (Lifecycle.finishOnceLocked_done_mono false (hpd b hq))
+    · rename_i hok
+      have hwr : s.woken < s.d2hReady := by
+        rcases hres with hwr | ⟨h0, _⟩
+        · exact hwr
+        · exact absurd h0 hok
+      split at hs
+      · cases hs
+        rw [endOp_eq (by simp; omega)]
+        refine ⟨Lifecycle.endOpLocked_consistent hl, ?_, hu, ?_, hpc, hqs,
+          by simpa using hwi', ?_, ?_, hpub⟩
+        · unfold Accounted; simp; omega
+        · unfold CountersOrdered; simp; omega
+        · simpa using hdr
+        · exact fun b hq => Lifecycle.endOpLocked_done_mono (hpd b hq)
+      · cases hs
+        refine ⟨hl, ?_, hu, ?_, hpc, hqs, by simpa using hwi', hdr, hpd, hpub⟩
+        · unfold Accounted; simp; omega
+        · unfold CountersOrdered; simp; omega
+  · cases hs
+
+private theorem step_coreInv_h2hDone {s s' : Send} {ok : Bool} (h : Inv s)
+    (hs : step s (.h2hDone ok) = some s') : CoreInv s' := by
+  obtain ⟨hl, hacc, hu, hcnt, hpc, hqs, hwi, hdr, hpd, _, _⟩ := h
+  unfold Accounted at hacc; unfold CountersOrdered at hcnt
+  simp only [step, h2hDone] at hs
+  split at hs
+  · have hnp : s.published = none := by
+      cases hq : s.published with
+      | none => rfl
+      | some b => have := hl.done_idle (hpd b hq); omega
+    split at hs
+    · cases hs
+      split
+      · dsimp only [finish]
+        rw [endOp_eq (by simp; omega)]
+        refine ⟨Lifecycle.endOpLocked_consistent (Lifecycle.finishOnceLocked_consistent true hl),
+          ?_, hu, ?_, hpc, hqs, ?_, ?_, ?_, ?_⟩
+        · unfold Accounted; simp; omega
+        · unfold CountersOrdered; simp; omega
+        · intro hlt; simp at hlt
+          exact ⟨by simpa using hl.finishOnceLocked_draining true, (hwi hlt).2⟩
+        · intro _ _; simp; omega
+        · simp [hnp]
+        · simp [hnp]
+      · rw [endOp_eq (by simp; omega)]
+        refine ⟨Lifecycle.endOpLocked_consistent hl, ?_, hu, ?_, hpc, hqs, by simpa using hwi,
+          ?_, ?_, ?_⟩
+        · unfold Accounted; simp; omega
+        · unfold CountersOrdered; simp; omega
+        · intro h1 h2; simp at h1 h2; have := hdr h1 h2; simp; omega
+        · simp [hnp]
+        · simp [hnp]
+    · cases hs
+      dsimp only [finish]
+      rw [endOp_eq (by simp; omega)]
+      refine ⟨Lifecycle.endOpLocked_consistent (Lifecycle.finishOnceLocked_consistent false hl),
+        ?_, hu, ?_, hpc, hqs, ?_, ?_, ?_, ?_⟩
+      · unfold Accounted; simp; omega
+      · unfold CountersOrdered; simp; omega
+      · intro hlt; simp at hlt
+        exact ⟨by simpa using hl.finishOnceLocked_draining false, (hwi hlt).2⟩
+      · intro hok _
+        obtain ⟨h1, h2⟩ := hl.finishOnceLocked_false_statusOk (by simpa using hok)
+        exact hdr h1 h2
+      · simp [hnp]
+      · simp [hnp]
+  · cases hs
+
+private theorem step_coreInv_start {s s' : Send} (h : Inv s)
+    (hs : step s .start = some s') : CoreInv s' := by
+  obtain ⟨hl, hacc, hu, hcnt, hpc, hqs, hwi, hdr, hpd, hpub, _⟩ := h
+  unfold Accounted at hacc; unfold CountersOrdered at hcnt
+  simp only [step, start] at hs
+  split at hs
+  · cases hs
+  · rename_i hng
+    have hpulled : s.pullStarted = true := by
+      cases hps : s.pullStarted
+      · exact absurd (Or.inl hps) hng
+      · rfl
+    have hdr0 : s.life.draining = false := by
+      cases hq : s.life.draining
+      · rfl
+      · exact absurd (Or.inr (Or.inr (Or.inl hq))) hng
+    split at hs
+    · cases hs
+      dsimp only [finish]
+      refine ⟨Lifecycle.finishOnceLocked_consistent true hl,
+        by unfold Accounted; simpa using hacc, hu, hcnt, hpc, hqs, ?_,
+        by intro _ _; dsimp; omega,
+        fun b hp => Lifecycle.finishOnceLocked_done_mono true (hpd b hp), hpub⟩
+      intro hlt; obtain ⟨_, hp⟩ := hwi hlt; exact ⟨hl.finishOnceLocked_draining true, hp⟩
+    · cases hs
+      rcases trySendNext_cases { s with started := true } with heq | ⟨hlt, hdr', hd', heq⟩ <;>
+        rw [heq]
+      · exact ⟨hl, by unfold Accounted; simpa using hacc, hu,
+          by unfold CountersOrdered; simpa using hcnt,
+          ⟨fun _ => hpulled, fun _ => rfl⟩, fun _ => rfl, hwi, hdr, hpd, hpub⟩
+      · simp at hlt hdr' hd'
+        refine ⟨Lifecycle.consistent_incr hl hdr', ?_, hu, ?_,
+          ⟨fun _ => hpulled, fun _ => rfl⟩, fun _ => rfl, ?_, ?_, ?_, hpub⟩
+        · unfold Accounted; simp; omega
+        · unfold CountersOrdered; simp; omega
+        · intro hlt'; simp at hlt'; have := (hwi (by omega)).1; rw [hdr0] at this; cases this
+        · simp [hdr']
+        · intro b hq; have := hpd b hq; simp [hd'] at this
+
+private theorem step_coreInv_d2hIssue {s s' : Send} {ok : Bool} (h : Inv s)
+    (hs : step s (.d2hIssue ok) = some s') : CoreInv s' := by
+  obtain ⟨hl, hacc, hu, hcnt, hpc, hqs, hwi, hdr, hpd, hpub, _⟩ := h
+  unfold Accounted at hacc; unfold CountersOrdered at hcnt
+  simp only [step, d2hIssue] at hs
+  split at hs
+  · cases hs
+  · rename_i hp
+    have hp' : s.d2hPending = true := by
+      cases hq : s.d2hPending
+      · exact absurd hq hp
+      · rfl
+    have hst : s.started = true := hpc.2 (Or.inl hp')
+    have hwle : s.woken ≤ s.d2hIssued := by
+      refine Nat.le_of_not_lt fun hlt => ?_
+      have := (hwi hlt).2; rw [hp'] at this; cases this
+    simp [hp'] at hacc hcnt
+    split at hs
+    · cases hs
+      refine ⟨hl, ?_, hu, ?_, ⟨hpc.1, fun _ => hst⟩, hqs, ?_, hdr, hpd, hpub⟩
+      · unfold Accounted; simp; omega
+      · unfold CountersOrdered; simp; omega
+      · intro hlt; simp at hlt; omega
+    · cases hs
+      dsimp only [finish]
+      rw [endOp_eq (by simp; omega)]
+      refine ⟨Lifecycle.endOpLocked_consistent (Lifecycle.finishOnceLocked_consistent false hl),
+        ?_, hu, ?_, ⟨hpc.1, fun _ => hst⟩, hqs, ?_, ?_, ?_, hpub⟩
+      · unfold Accounted; simp; omega
+      · unfold CountersOrdered; simp; omega
+      · intro hlt; simp at hlt; omega
+      · intro hok _
+        obtain ⟨h1, h2⟩ := hl.finishOnceLocked_false_statusOk (by simpa using hok)
+        exact hdr h1 h2
+      · exact fun b hq =>
+          Lifecycle.endOpLocked_done_mono (Lifecycle.finishOnceLocked_done_mono false (hpd b hq))
+
 /-- Each event preserves the invariant. -/
 theorem step_inv {s s' : Send} {e : Ev} (h : Inv s) (hs : step s e = some s') : Inv s' := by
-  obtain ⟨hl, hacc, hu, hcnt, hpc, hqs, hwi, hdr, hpd, hpub, hc⟩ := h
-  have hc' : ChainInv s' := step_chainInv hl hcnt hacc hqs hc hs
-  suffices hb :
-      s'.life.Consistent ∧ Accounted s' ∧ s'.underflow = false ∧ CountersOrdered s' ∧
-      PullClaimed s' ∧ (0 < s'.queued → s'.started = true) ∧
-      (s'.d2hIssued < s'.woken → s'.life.draining = true ∧ s'.d2hPending = false) ∧
-      (s'.life.statusOk = true → s'.life.draining = true → s'.h2hOk = s'.numLayers) ∧
-      (∀ b, s'.published = some b → s'.life.done = true) ∧
-      (s'.published = some true → s'.h2hOk = s'.numLayers) by
+  have hc' : ChainInv s' := step_chainInv h.life h.counters h.accounted h.queued_started h.chain hs
+  suffices hb : CoreInv s' by
     obtain ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10⟩ := hb
     exact ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, hc'⟩
-  unfold Accounted at hacc
-  unfold CountersOrdered at hcnt
   cases e with
+  | start => exact step_coreInv_start h hs
+  | d2hIssue ok => exact step_coreInv_d2hIssue h hs
+  | wake ok => exact step_coreInv_wake h hs
+  | h2hDone ok => exact step_coreInv_h2hDone h hs
   | beginPull =>
+    obtain ⟨hl, hacc, hu, hcnt, hpc, hqs, hwi, hdr, hpd, hpub, _⟩ := h
     simp only [step, beginPull] at hs
     split at hs
     · cases hs
     · cases hs
-      refine ⟨hl, by unfold Accounted; simpa using hacc, hu,
-        by unfold CountersOrdered; simpa using hcnt,
+      exact ⟨hl, by unfold Accounted at hacc ⊢; simpa using hacc, hu,
+        by unfold CountersOrdered at hcnt ⊢; simpa using hcnt,
         ⟨fun _ => rfl, hpc.2⟩, hqs, hwi, hdr, hpd, hpub⟩
-  | start =>
-    simp only [step, start] at hs
-    split at hs
-    · cases hs
-    · rename_i hng
-      have hpulled : s.pullStarted = true := by
-        cases hps : s.pullStarted
-        · exact absurd (Or.inl hps) hng
-        · rfl
-      have hdr0 : s.life.draining = false := by
-        cases hq : s.life.draining
-        · rfl
-        · exact absurd (Or.inr (Or.inr (Or.inl hq))) hng
-      split at hs
-      · cases hs
-        dsimp only [finish]
-        refine ⟨Lifecycle.finishOnceLocked_consistent true hl,
-          by unfold Accounted; simpa using hacc, hu, hcnt, hpc, hqs, ?_,
-          by intro _ _; omega,
-          fun b hp => Lifecycle.finishOnceLocked_done_mono true (hpd b hp), hpub⟩
-        intro hlt
-        obtain ⟨_, hp⟩ := hwi hlt
-        exact ⟨hl.finishOnceLocked_draining true, hp⟩
-      · cases hs
-        rcases trySendNext_cases { s with started := true } with heq | ⟨hlt, hdr', hd', heq⟩ <;>
-          rw [heq]
-        · exact ⟨hl, by unfold Accounted; simpa using hacc, hu,
-            by unfold CountersOrdered; simpa using hcnt,
-            ⟨fun _ => hpulled, fun _ => rfl⟩, fun _ => rfl, hwi, hdr, hpd, hpub⟩
-        · simp at hlt hdr' hd'
-          refine ⟨Lifecycle.consistent_incr hl hdr', ?_, hu, ?_,
-            ⟨fun _ => hpulled, fun _ => rfl⟩, fun _ => rfl, ?_, ?_, ?_, hpub⟩
-          · unfold Accounted; simp; omega
-          · unfold CountersOrdered; simp; omega
-          · intro hlt'
-            simp at hlt'
-            have := (hwi (by omega)).1
-            rw [hdr0] at this; cases this
-          · simp [hdr']
-          · intro b hq
-            have := hpd b hq
-            simp [hd'] at this
   | d2hBegin =>
+    obtain ⟨hl, hacc, hu, hcnt, hpc, hqs, hwi, hdr, hpd, hpub, _⟩ := h
+    unfold Accounted at hacc; unfold CountersOrdered at hcnt
     simp only [step, d2hBegin] at hs
     split at hs
     · rename_i hg
@@ -386,50 +522,13 @@ theorem step_inv {s s' : Send} {e : Ev} (h : Inv s) (hs : step s e = some s') : 
         fun _ => hst, ?_, ?_, ?_, hpub⟩
       · unfold Accounted; simp [hp] at hacc; simp; omega
       · unfold CountersOrdered; simp [hp] at hcnt; simp; omega
-      · intro hlt
-        simp at hlt
-        have := (hwi hlt).1
-        rw [hact.2] at this; cases this
+      · intro hlt; simp at hlt; have := (hwi hlt).1; rw [hact.2] at this; cases this
       · simp [hdr']
-      · intro b hq
-        have := hpd b hq
-        simp [hact.1] at this
+      · intro b hq; have := hpd b hq; simp [hact.1] at this
     · cases hs
-  | d2hIssue ok =>
-    simp only [step, d2hIssue] at hs
-    split at hs
-    · cases hs
-    · rename_i hp
-      have hp' : s.d2hPending = true := by
-        cases hq : s.d2hPending
-        · exact absurd hq hp
-        · rfl
-      have hst : s.started = true := hpc.2 (Or.inl hp')
-      have hwle : s.woken ≤ s.d2hIssued := by
-        refine Nat.le_of_not_lt fun hlt => ?_
-        have := (hwi hlt).2
-        rw [hp'] at this; cases this
-      simp [hp'] at hacc hcnt
-      split at hs
-      · cases hs
-        refine ⟨hl, ?_, hu, ?_, ⟨hpc.1, fun _ => hst⟩, hqs, ?_, hdr, hpd, hpub⟩
-        · unfold Accounted; simp; omega
-        · unfold CountersOrdered; simp; omega
-        · intro hlt; simp at hlt; omega
-      · cases hs
-        dsimp only [finish]
-        rw [endOp_eq (by simp; omega)]
-        refine ⟨Lifecycle.endOpLocked_consistent (Lifecycle.finishOnceLocked_consistent false hl),
-          ?_, hu, ?_, ⟨hpc.1, fun _ => hst⟩, hqs, ?_, ?_, ?_, hpub⟩
-        · unfold Accounted; simp; omega
-        · unfold CountersOrdered; simp; omega
-        · intro hlt; simp at hlt; omega
-        · intro hok _
-          obtain ⟨h1, h2⟩ := hl.finishOnceLocked_false_statusOk (by simpa using hok)
-          exact hdr h1 h2
-        · exact fun b hq =>
-            Lifecycle.endOpLocked_done_mono (Lifecycle.finishOnceLocked_done_mono false (hpd b hq))
   | d2hReady =>
+    obtain ⟨hl, hacc, hu, hcnt, hpc, hqs, hwi, hdr, hpd, hpub, _⟩ := h
+    unfold Accounted at hacc; unfold CountersOrdered at hcnt
     simp only [step, markD2hReady] at hs
     split at hs
     · cases hs
@@ -437,6 +536,8 @@ theorem step_inv {s s' : Send} {e : Ev} (h : Inv s) (hs : step s e = some s') : 
         by unfold CountersOrdered; simp; omega, hpc, hqs, hwi, hdr, hpd, hpub⟩
     · cases hs
   | d2hEnd =>
+    obtain ⟨hl, hacc, hu, hcnt, hpc, hqs, hwi, hdr, hpd, hpub, _⟩ := h
+    unfold Accounted at hacc; unfold CountersOrdered at hcnt
     simp only [step, d2hEnd] at hs
     split at hs
     · cases hs
@@ -448,57 +549,9 @@ theorem step_inv {s s' : Send} {e : Ev} (h : Inv s) (hs : step s e = some s') : 
       · simpa using hdr
       · exact fun b hq => Lifecycle.endOpLocked_done_mono (hpd b hq)
     · cases hs
-  | wake ok =>
-    simp only [step, wake] at hs
-    split at hs
-    · rename_i hg
-      obtain ⟨hwk, hres⟩ := hg
-      -- after the callback, any layer past the issued copies was resolved by
-      -- `fail_unissued_layers`, on a draining send with no dispatch pending
-      have hwi' : s.d2hIssued < s.woken + 1 → s.life.draining = true ∧ s.d2hPending = false := by
-        intro hlt
-        rcases hres with hwr | ⟨_, hdr', hp', _⟩
-        · exact hwi (by omega)
-        · exact ⟨hdr', hp'⟩
-      split at hs
-      · -- the copy failed (or was never issued): Finish(error), then the cleanup ends the op
-        cases hs
-        dsimp only [finish]
-        rw [endOp_eq (by simp; omega)]
-        refine ⟨Lifecycle.endOpLocked_consistent (Lifecycle.finishOnceLocked_consistent false hl),
-          ?_, hu, ?_, hpc, hqs, ?_, ?_, ?_, hpub⟩
-        · unfold Accounted; simp; omega
-        · unfold CountersOrdered; simp; omega
-        · intro hlt
-          simp at hlt
-          exact ⟨by simpa using hl.finishOnceLocked_draining false, (hwi' hlt).2⟩
-        · intro hok _
-          obtain ⟨h1, h2⟩ := hl.finishOnceLocked_false_statusOk (by simpa using hok)
-          exact hdr h1 h2
-        · exact fun b hq =>
-            Lifecycle.endOpLocked_done_mono (Lifecycle.finishOnceLocked_done_mono false (hpd b hq))
-      · rename_i hok
-        have hwr : s.woken < s.d2hReady := by
-          rcases hres with hwr | ⟨h0, _⟩
-          · exact hwr
-          · exact absurd h0 hok
-        split at hs
-        · -- draining: the layer is dropped, the op ends
-          cases hs
-          rw [endOp_eq (by simp; omega)]
-          refine ⟨Lifecycle.endOpLocked_consistent hl, ?_, hu, ?_, hpc, hqs,
-            by simpa using hwi', ?_, ?_, hpub⟩
-          · unfold Accounted; simp; omega
-          · unfold CountersOrdered; simp; omega
-          · simpa using hdr
-          · exact fun b hq => Lifecycle.endOpLocked_done_mono (hpd b hq)
-        · -- scheduled on the push pool; the op is carried over
-          cases hs
-          refine ⟨hl, ?_, hu, ?_, hpc, hqs, by simpa using hwi', hdr, hpd, hpub⟩
-          · unfold Accounted; simp; omega
-          · unfold CountersOrdered; simp; omega
-    · cases hs
   | h2hIssue =>
+    obtain ⟨hl, hacc, hu, hcnt, hpc, hqs, hwi, hdr, hpd, hpub, _⟩ := h
+    unfold Accounted at hacc; unfold CountersOrdered at hcnt
     simp only [step, h2hIssue] at hs
     split at hs
     · cases hs
@@ -508,15 +561,12 @@ theorem step_inv {s s' : Send} {e : Ev} (h : Inv s) (hs : step s e = some s') : 
         have := Lifecycle.beginOp_inFlight hb
         have hact := Lifecycle.beginOp_active hb
         have hdr' := Lifecycle.beginOp_draining hb
-        refine ⟨Lifecycle.beginOp_consistent hl hb, ?_, hu, ?_, hpc, hqs, ?_,
-          ?_, ?_, hpub⟩
+        refine ⟨Lifecycle.beginOp_consistent hl hb, ?_, hu, ?_, hpc, hqs, ?_, ?_, ?_, hpub⟩
         · unfold Accounted; simp; omega
         · unfold CountersOrdered; simp; omega
         · intro hlt; simp at hlt; have := (hwi hlt).1; rw [hact.2] at this; cases this
         · simp [hdr']
-        · intro b hq
-          have := hpd b hq
-          simp [hact.1] at this
+        · intro b hq; have := hpd b hq; simp [hact.1] at this
       · cases hs
         rw [endOp_eq (by simp; omega)]
         refine ⟨Lifecycle.endOpLocked_consistent hl, ?_, hu, ?_, hpc, hqs, by simpa using hwi,
@@ -526,6 +576,8 @@ theorem step_inv {s s' : Send} {e : Ev} (h : Inv s) (hs : step s e = some s') : 
         · simpa using hdr
         · exact fun b hq => Lifecycle.endOpLocked_done_mono (hpd b hq)
   | sendNext =>
+    obtain ⟨hl, hacc, hu, hcnt, hpc, hqs, hwi, hdr, hpd, hpub, _⟩ := h
+    unfold Accounted at hacc; unfold CountersOrdered at hcnt
     simp only [step, sendNext] at hs
     split at hs
     · cases hs
@@ -546,83 +598,29 @@ theorem step_inv {s s' : Send} {e : Ev} (h : Inv s) (hs : step s e = some s') : 
         · unfold Accounted; simp; omega
         · unfold CountersOrdered; simp; omega
         · simp [hdr']
-        · intro b hq
-          have := hpd b hq
-          simp [hd'] at this
-  | h2hDone ok =>
-    simp only [step, h2hDone] at hs
-    split at hs
-    · -- a push is outstanding, so the session is not settled, so not published
-      have hnp : s.published = none := by
-        cases hq : s.published with
-        | none => rfl
-        | some b =>
-          have := hl.done_idle (hpd b hq)
-          omega
-      split at hs
-      · cases hs
-        split
-        · -- the last push: Finish() then the cleanup ends the op
-          dsimp only [finish]
-          rw [endOp_eq (by simp; omega)]
-          refine ⟨Lifecycle.endOpLocked_consistent (Lifecycle.finishOnceLocked_consistent true hl),
-            ?_, hu, ?_, hpc, hqs, ?_, ?_, ?_, ?_⟩
-          · unfold Accounted; simp; omega
-          · unfold CountersOrdered; simp; omega
-          · intro hlt
-            simp at hlt
-            exact ⟨by simpa using hl.finishOnceLocked_draining true, (hwi hlt).2⟩
-          · intro _ _; simp; omega
-          · simp [hnp]
-          · simp [hnp]
-        · rw [endOp_eq (by simp; omega)]
-          refine ⟨Lifecycle.endOpLocked_consistent hl, ?_, hu, ?_, hpc, hqs, by simpa using hwi,
-            ?_, ?_, ?_⟩
-          · unfold Accounted; simp; omega
-          · unfold CountersOrdered; simp; omega
-          · intro h1 h2
-            simp at h1 h2
-            have := hdr h1 h2
-            simp; omega
-          · simp [hnp]
-          · simp [hnp]
-      · cases hs
-        dsimp only [finish]
-        rw [endOp_eq (by simp; omega)]
-        refine ⟨Lifecycle.endOpLocked_consistent (Lifecycle.finishOnceLocked_consistent false hl),
-          ?_, hu, ?_, hpc, hqs, ?_, ?_, ?_, ?_⟩
-        · unfold Accounted; simp; omega
-        · unfold CountersOrdered; simp; omega
-        · intro hlt
-          simp at hlt
-          exact ⟨by simpa using hl.finishOnceLocked_draining false, (hwi hlt).2⟩
-        · intro hok _
-          obtain ⟨h1, h2⟩ := hl.finishOnceLocked_false_statusOk (by simpa using hok)
-          exact hdr h1 h2
-        · simp [hnp]
-        · simp [hnp]
-    · cases hs
+        · intro b hq; have := hpd b hq; simp [hd'] at this
   | cancel =>
+    obtain ⟨hl, hacc, hu, hcnt, hpc, hqs, hwi, hdr, hpd, hpub, _⟩ := h
     simp only [step, cancel] at hs
     cases hs
     dsimp only [finish]
     refine ⟨Lifecycle.finishOnceLocked_consistent false hl,
-      by unfold Accounted; simpa using hacc, hu,
-      by unfold CountersOrdered; simpa using hcnt, hpc, hqs, ?_, ?_,
+      by unfold Accounted at hacc ⊢; simpa using hacc, hu,
+      by unfold CountersOrdered at hcnt ⊢; simpa using hcnt, hpc, hqs, ?_, ?_,
       fun b hq => Lifecycle.finishOnceLocked_done_mono false (hpd b hq), hpub⟩
-    · intro hlt
-      exact ⟨hl.finishOnceLocked_draining false, (hwi hlt).2⟩
+    · intro hlt; exact ⟨hl.finishOnceLocked_draining false, (hwi hlt).2⟩
     · intro hok _
       obtain ⟨h1, h2⟩ := hl.finishOnceLocked_false_statusOk (by simpa using hok)
       exact hdr h1 h2
   | publish =>
+    obtain ⟨hl, hacc, hu, hcnt, hpc, hqs, hwi, hdr, _, _, _⟩ := h
     simp only [step, publish] at hs
     split at hs
     · rename_i hd
       obtain ⟨hdone, _⟩ := hd
       cases hs
-      refine ⟨hl, by unfold Accounted; simpa using hacc, hu,
-        by unfold CountersOrdered; simpa using hcnt, hpc, hqs, hwi, hdr, fun _ _ => hdone, ?_⟩
+      refine ⟨hl, by unfold Accounted at hacc ⊢; simpa using hacc, hu,
+        by unfold CountersOrdered at hcnt ⊢; simpa using hcnt, hpc, hqs, hwi, hdr, fun _ _ => hdone, ?_⟩
       simp
       intro hst
       exact hdr hst (hl.done_draining hdone)

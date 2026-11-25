@@ -38,6 +38,15 @@ theorem subPlanUuid_pos_of_pos (uuid : UInt64) {index : Nat} (h : 0 < index) :
     exact ⟨hpos, uint64_and_mask_le _⟩
   · decide
 
+private theorem of_ite_eq {α : Type} {p : Prop} [Decidable p] {t e v : α}
+    (h : (if p then t else e) = v) : (p ∧ t = v) ∨ (¬ p ∧ e = v) := by
+  by_cases hp : p
+  · rw [if_pos hp] at h; exact Or.inl ⟨hp, h⟩
+  · rw [if_neg hp] at h; exact Or.inr ⟨hp, h⟩
+
+private theorem bool_cases (b : Bool) : b = false ∨ b = true := by
+  cases b <;> simp
+
 /-- **Aliased-page windowing guard (`planSubTransfers_no_aliased_window_split`,
 `PlanSubTransfers` in `reshard_coordinator.cc`)**:
 Whenever `planSubTransfers` produces a multi-window chain (`chain.count > 1`),
@@ -53,23 +62,23 @@ theorem planSubTransfers_no_aliased_window_split {args : PlanArgs} {chain : SubT
         windowsForTag (counts.getD i 0) (windows.getD i 0)
       hasWindowedTagSharingIds (idsByTag args.dstDeviceBlockIds counts) winPerTag = false := by
   unfold planSubTransfers at hplan
-  split at hplan; · cases hplan
-  split at hplan; · injection hplan with h; subst h; simp at hgt
-  split at hplan; · cases hplan
-  cases hcnt :
-      (if args.dstBlockCounts.isEmpty then
-        if args.numTags != 1 then none else some [args.dstDeviceBlockIds.length]
-      else if args.dstBlockCounts.length != args.numTags then none
-      else some args.dstBlockCounts) with
-  | none => simp only [hcnt] at hplan; injection hplan with h; subst h; simp at hgt
+  have hnot_empty : ({} : SubTransferChain) ≠ chain := fun h => by subst h; exact absurd hgt (by decide)
+  rcases of_ite_eq hplan with ⟨_, h⟩ | ⟨_, hplan⟩; · cases h
+  rcases of_ite_eq hplan with ⟨_, h⟩ | ⟨_, hplan⟩; · exact absurd (Option.some.inj h) hnot_empty
+  rcases of_ite_eq hplan with ⟨_, h⟩ | ⟨_, hplan⟩; · cases h
+  generalize (if args.dstBlockCounts.isEmpty = true then
+      if (args.numTags != 1) = true then none else some [args.dstDeviceBlockIds.length]
+    else if (args.dstBlockCounts.length != args.numTags) = true then none else some args.dstBlockCounts) = cOpt at hplan
+  cases cOpt with
+  | none => exact absurd (Option.some.inj hplan) hnot_empty
   | some counts =>
-    simp only [hcnt] at hplan
-    split at hplan; · injection hplan with h; subst h; simp at hgt
-    split at hplan; · injection hplan with h; subst h; simp at hgt
-    rename_i hno_share
-    split at hplan; · injection hplan with h; subst h; simp at hgt
+    change (if ((counts.any fun c => c == 0) ||
+        counts.foldl (· + ·) 0 != args.dstDeviceBlockIds.length) = true then _ else _) = some chain at hplan
+    rcases of_ite_eq hplan with ⟨_, h⟩ | ⟨_, hplan⟩; · exact absurd (Option.some.inj h) hnot_empty
+    rcases of_ite_eq hplan with ⟨_, h⟩ | ⟨hno_share, hplan⟩; · exact absurd (Option.some.inj h) hnot_empty
+    rcases of_ite_eq hplan with ⟨_, h⟩ | ⟨_, hplan⟩; · exact absurd (Option.some.inj h) hnot_empty
     injection hplan with h; subst h
-    exact ⟨by simp, counts, by simpa using hno_share⟩
+    exact ⟨by simp only [List.length_map, List.length_range], counts, Bool.eq_false_iff.mpr hno_share⟩
 
 /-! ## Part II — Worker chain folding -/
 
@@ -247,6 +256,24 @@ private theorem note_unanchored (c : ChainProgress) (uuid index count : Nat) (h 
 
 /-! ### `recordTerminal` -/
 
+private theorem goodEntry_single_of_le {s : SubSession}
+    (hidx : s.index < max 1 s.count) (hle : s.count ≤ 1) :
+    GoodEntry (max 1 s.count, [s.index]) :=
+  ⟨by simp, fun _ hi => by simp only [List.mem_singleton] at hi; omega,
+    by simp only [List.length_singleton]; omega⟩
+
+private theorem goodEntry_single_of_untracked {c : ChainProgress} {s : SubSession}
+    (hidx : s.index < max 1 s.count) (hret : s.retired = false) (hok : s.ok = true)
+    (hs : ChainedTracked c s)
+    (hnot : c.present = false ∨ (c.subSessions.contains (some s.uuid) = false ∧ c.anchored = false)) :
+    GoodEntry (max 1 s.count, [s.index]) :=
+  goodEntry_single_of_le hidx <| by
+    rcases Nat.lt_or_ge 1 s.count with hgt | hle
+    · obtain ⟨hp, hf | ha⟩ := hs hgt hret hok
+      · rcases hnot with hnp | ⟨hnf, _⟩ <;> simp_all
+      · rcases hnot with hnp | ⟨_, hna⟩ <;> simp_all
+    · exact hle
+
 /-- Shape of one `RecordPoolReshardTerminalLocked` call: the entry's presence
 and anchoring are kept, slot 0 stays anchored, every tracked session stays
 tracked, and a `done` log entry is good. -/
@@ -258,66 +285,45 @@ private theorem recordTerminal_shape (c : ChainProgress) (ss : List SubSession) 
     (∀ t, ChainedTracked c t → ChainedTracked r.1 t) ∧
     (∀ k idx, r.2 = .done k idx → GoodEntry (k, idx)) ∧
     (∀ ok, r.2 = .direct ok ∨ r.2 = .stray ok → ok = true → GoodEntry (max 1 s.count, [s.index])) := by
-  -- A chained OK session is never `direct` or `stray`.
-  have hsingle : ∀ ok, (recordTerminal c ss s).2 = .direct ok ∨ (recordTerminal c ss s).2 = .stray ok →
-      ok = true → GoodEntry (max 1 s.count, [s.index]) := by
-    intro ok hok htrue
-    subst htrue
-    have hok' : s.ok = true := by
-      unfold recordTerminal at hok
-      rcases hok with hok | hok <;> (repeat' split at hok) <;> simp_all
-    have hcount : s.count ≤ 1 := by
-      rcases Nat.lt_or_ge 1 s.count with hgt | hle
-      · exfalso
-        obtain ⟨hpres, hin⟩ := hs hgt hret hok'
-        unfold recordTerminal at hok
-        rw [hpres] at hok
-        simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hok
-        rcases hin with hin | hin
-        · rw [hin] at hok
-          simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hok
-          rcases hok with hok | hok <;> (repeat' split at hok) <;> simp_all
-        · rw [hin] at hok
-          rcases hok with hok | hok <;> (repeat' split at hok) <;> simp_all
-      · exact hle
-    have hidx0 : s.index = 0 := by
-      have : max 1 s.count = 1 := by omega
-      omega
-    refine ⟨by simp, ?_, by simp only [List.length_singleton]; omega⟩
-    intro i hi
-    simp only [List.mem_singleton] at hi
-    subst hi
-    omega
-  refine ⟨?_, ?_, ?_, ?_, ?_, hsingle⟩
-  all_goals unfold recordTerminal
-  all_goals (try dsimp only)
-  · repeat' split
-    all_goals rfl
-  · repeat' split
-    all_goals rfl
-  · repeat' split
-    all_goals first | exact h0 | (intro _; rfl)
-  · intro t ht hc hr ho
-    obtain ⟨hp, hin⟩ := ht hc hr ho
-    repeat' split
-    all_goals (try exact ⟨hp, hin⟩)
-    -- the `done` arm: slots cleared, but the entry was anchored
-    rename_i hpres hfound _ _ hall
-    refine ⟨hp, Or.inr ?_⟩
-    simp only [Bool.not_eq_true'] at hpres hfound
-    have hne : c.subSessions ≠ [] := by
-      intro h; rw [h] at hfound; simp at hfound
-    have hfilled := slot0_filled_of_all_settled (ss := ss) hne (by simpa using hall)
-    show c.anchored = true
-    cases hanch : c.anchored with
-    | false => exact absurd (h0 hanch) hfilled
-    | true => rfl
-  · intro k idx h
-    repeat' split at h
-    all_goals (try cases h)
-    rename_i hall
-    have heq : (settledSlots ss c.subSessions).length = c.subSessions.length := by simpa using hall
-    exact ⟨settledSlots_nodup _ _, settledSlots_lt _ _, Nat.le_of_eq heq.symm⟩
+  dsimp only
+  rcases bool_cases c.present with hp | hp
+  · rw [show recordTerminal c ss s = (c, .direct s.ok) by unfold recordTerminal; rw [hp]; rfl]
+    exact ⟨rfl, rfl, h0, fun _ h => h, nofun, by
+      rintro _ (h | h) rfl; · injection h with hok; exact goodEntry_single_of_untracked hidx hret hok hs (Or.inl hp)
+      · cases h⟩
+  · rcases bool_cases (c.subSessions.contains (some s.uuid)) with hfnd | hfnd
+    · rcases bool_cases c.anchored with hanch | hanch
+      · rw [show recordTerminal c ss s = (c, .stray s.ok) by unfold recordTerminal; rw [hp, hfnd, hanch]; rfl]
+        exact ⟨rfl, rfl, h0, fun _ h => h, nofun, by
+          rintro _ (h | h) rfl; · cases h
+          · injection h with hok; exact goodEntry_single_of_untracked hidx hret hok hs (Or.inr ⟨hfnd, hanch⟩)⟩
+      · rw [show recordTerminal c ss s = (c, .supersededIgnored) by unfold recordTerminal; rw [hp, hfnd, hanch]; rfl]
+        exact ⟨rfl, rfl, h0, fun _ h => h, nofun, by rintro _ (h | h) <;> cases h⟩
+    · rcases bool_cases (c.failed || c.completed) with hfc | hfc
+      · rcases bool_cases s.ok with hok | hok
+        · rw [show recordTerminal c ss s = ({ c with failed := true }, .failed) by
+            unfold recordTerminal; rw [hp, hfnd, hfc, hok]; rfl]
+          exact ⟨rfl, rfl, h0, fun _ h => h, nofun, by rintro _ (h | h) <;> cases h⟩
+        · rcases bool_cases ((settledSlots ss c.subSessions).length == c.subSessions.length) with hall | hall
+          · rw [show recordTerminal c ss s = (c, .settledPartial) by
+              unfold recordTerminal; rw [hp, hfnd, hfc, hok]; dsimp only; rw [hall]; rfl]
+            exact ⟨rfl, rfl, h0, fun _ h => h, nofun, by rintro _ (h | h) <;> cases h⟩
+          · rw [show recordTerminal c ss s =
+                ({ c with completed := true, subSessions := [] },
+                 .done c.subSessions.length (settledSlots ss c.subSessions)) by
+              unfold recordTerminal; rw [hp, hfnd, hfc, hok]; dsimp only; rw [hall]; rfl]
+            have hne : c.subSessions ≠ [] := fun h => by rw [h] at hfnd; simp at hfnd
+            have heq : (settledSlots ss c.subSessions).length = c.subSessions.length := beq_iff_eq.mp hall
+            have hanch_t : c.anchored = true := by
+              rcases bool_cases c.anchored with ha | ha
+              · exact absurd (h0 ha) (slot0_filled_of_all_settled (ss := ss) hne heq)
+              · exact ha
+            refine ⟨rfl, rfl, fun _ => rfl, fun _ ht hc hr ho => ⟨(ht hc hr ho).1, Or.inr hanch_t⟩, ?_,
+              by rintro _ (h | h) <;> cases h⟩
+            intro k idx hd; injection hd with hk hidx_eq; subst hk hidx_eq
+            exact ⟨settledSlots_nodup _ _, settledSlots_lt _ _, Nat.le_of_eq heq.symm⟩
+      · rw [show recordTerminal c ss s = (c, .alreadyReported) by unfold recordTerminal; rw [hp, hfnd, hfc]; rfl]
+        exact ⟨rfl, rfl, h0, fun _ h => h, nofun, by rintro _ (h | h) <;> cases h⟩
 
 /-! ### The poll fold -/
 
@@ -731,6 +737,18 @@ theorem init_workerWaitOpenInv : WorkerWaitOpenInv WorkerState.init where
   sessionIndex := fun _ h => by cases h
   tracked := fun _ h => by cases h
 
+private theorem goodEntry_single_of_untracked_waitOpen {c : ChainProgress} {s : SubSession}
+    (hidx : s.index < max 1 s.count) (hret : s.retired = false) (hok : s.ok = true)
+    (hs : ChainedTrackedWaitOpen c s)
+    (hnot : c.present = false ∨
+      (c.subSessions.contains (some s.uuid) = false ∧ c.anchored = false ∧ (c.failed || c.completed) = false)) :
+    GoodEntry (max 1 s.count, [s.index]) :=
+  goodEntry_single_of_le hidx <| by
+    rcases Nat.lt_or_ge 1 s.count with hgt | hle
+    · obtain ⟨hp, hf | ha | hfl | hcm⟩ := hs hgt hret hok <;>
+        (rcases hnot with hnp | ⟨hnf, hna, hnfc⟩ <;> simp_all)
+    · exact hle
+
 private theorem recordTerminalWaitOpen_shape (c : ChainProgress) (ss : List SubSession)
     (s : SubSession) (hidx : s.index < max 1 s.count) (hret : s.retired = false)
     (hs : ChainedTrackedWaitOpen c s) :
@@ -739,57 +757,48 @@ private theorem recordTerminalWaitOpen_shape (c : ChainProgress) (ss : List SubS
     (∀ t, ChainedTrackedWaitOpen c t → ChainedTrackedWaitOpen r.1 t) ∧
     (∀ k idx, r.2 = .done k idx → GoodEntry (k, idx)) ∧
     (∀ ok, r.2 = .direct ok ∨ r.2 = .stray ok → ok = true → GoodEntry (max 1 s.count, [s.index])) := by
-  have hsingle : ∀ ok,
-      (recordTerminalWaitOpen c ss s).2 = .direct ok ∨ (recordTerminalWaitOpen c ss s).2 = .stray ok →
-      ok = true → GoodEntry (max 1 s.count, [s.index]) := by
-    intro ok hok htrue
-    subst htrue
-    have hok' : s.ok = true := by
-      unfold recordTerminalWaitOpen at hok
-      rcases hok with hok | hok <;> (repeat' split at hok) <;> simp_all
-    have hcount : s.count ≤ 1 := by
-      rcases Nat.lt_or_ge 1 s.count with hgt | hle
-      · exfalso
-        obtain ⟨hpres, hin⟩ := hs hgt hret hok'
-        unfold recordTerminalWaitOpen at hok
-        rw [hpres] at hok
-        simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hok
-        rcases hin with hin | hin | hfail | hcomp
-        · rw [hin] at hok
-          simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hok
-          rcases hok with hok | hok <;> (repeat' split at hok) <;> simp_all
-        · rw [hin] at hok
-          rcases hok with hok | hok <;> (repeat' split at hok) <;> simp_all
-        · rw [hfail] at hok
-          rcases hok with hok | hok <;> (repeat' split at hok) <;> simp_all
-        · rw [hcomp] at hok
-          rcases hok with hok | hok <;> (repeat' split at hok) <;> simp_all
-      · exact hle
-    have hidx0 : s.index = 0 := by
-      have : max 1 s.count = 1 := by omega
-      omega
-    refine ⟨by simp, ?_, by simp only [List.length_singleton]; omega⟩
-    intro i hi
-    simp only [List.mem_singleton] at hi
-    subst hi; omega
-  refine ⟨?_, ?_, ?_, hsingle⟩
-  all_goals unfold recordTerminalWaitOpen
-  all_goals (try dsimp only)
-  · repeat' split
-    all_goals rfl
-  · intro t ht hc hr ho
-    obtain ⟨hp, hin⟩ := ht hc hr ho
-    repeat' split
-    all_goals first
-      | exact ⟨hp, hin⟩
-      | exact ⟨hp, Or.inr (Or.inr (Or.inl rfl))⟩
-      | exact ⟨hp, Or.inr (Or.inr (Or.inr rfl))⟩
-  · intro k idx h
-    repeat' split at h
-    all_goals (try cases h)
-    rename_i hall
-    have heq : (settledSlots ss c.subSessions).length = c.subSessions.length := by simpa using hall
-    exact ⟨settledSlots_nodup _ _, settledSlots_lt _ _, Nat.le_of_eq heq.symm⟩
+  dsimp only
+  rcases bool_cases c.present with hp | hp
+  · rw [show recordTerminalWaitOpen c ss s = (c, .direct s.ok) by unfold recordTerminalWaitOpen; rw [hp]; rfl]
+    exact ⟨rfl, fun _ h => h, nofun, by
+      rintro _ (h | h) rfl; · injection h with hok; exact goodEntry_single_of_untracked_waitOpen hidx hret hok hs (Or.inl hp)
+      · cases h⟩
+  · rcases bool_cases (c.subSessions.contains (some s.uuid)) with hfnd | hfnd
+    · rcases bool_cases c.anchored with hanch | hanch
+      · rcases bool_cases (c.failed || c.completed) with hfc | hfc
+        · rw [show recordTerminalWaitOpen c ss s = (c, .stray s.ok) by
+            unfold recordTerminalWaitOpen; rw [hp, hfnd, hanch, hfc]; rfl]
+          exact ⟨rfl, fun _ h => h, nofun, by
+            rintro _ (h | h) rfl; · cases h
+            · injection h with hok; exact goodEntry_single_of_untracked_waitOpen hidx hret hok hs (Or.inr ⟨hfnd, hanch, hfc⟩)⟩
+        · rw [show recordTerminalWaitOpen c ss s = (c, .alreadyReported) by
+            unfold recordTerminalWaitOpen; rw [hp, hfnd, hanch, hfc]; rfl]
+          exact ⟨rfl, fun _ h => h, nofun, by rintro _ (h | h) <;> cases h⟩
+      · rw [show recordTerminalWaitOpen c ss s = (c, .supersededIgnored) by
+          unfold recordTerminalWaitOpen; rw [hp, hfnd, hanch]; rfl]
+        exact ⟨rfl, fun _ h => h, nofun, by rintro _ (h | h) <;> cases h⟩
+    · rcases bool_cases (c.failed || c.completed) with hfc | hfc
+      · rcases bool_cases s.ok with hok | hok
+        · rw [show recordTerminalWaitOpen c ss s = ({ c with failed := true }, .failed) by
+            unfold recordTerminalWaitOpen; rw [hp, hfnd, hfc, hok]; rfl]
+          exact ⟨rfl, fun _ ht hc hr ho => ⟨(ht hc hr ho).1, Or.inr (Or.inr (Or.inl rfl))⟩, nofun,
+            by rintro _ (h | h) <;> cases h⟩
+        · rcases bool_cases ((settledSlots ss c.subSessions).length == c.subSessions.length) with hall | hall
+          · rw [show recordTerminalWaitOpen c ss s = (c, .settledPartial) by
+              unfold recordTerminalWaitOpen; rw [hp, hfnd, hfc, hok]; dsimp only; rw [hall]; rfl]
+            exact ⟨rfl, fun _ h => h, nofun, by rintro _ (h | h) <;> cases h⟩
+          · rw [show recordTerminalWaitOpen c ss s =
+                ({ c with completed := true, subSessions := [] },
+                 .done c.subSessions.length (settledSlots ss c.subSessions)) by
+              unfold recordTerminalWaitOpen; rw [hp, hfnd, hfc, hok]; dsimp only; rw [hall]; rfl]
+            have heq : (settledSlots ss c.subSessions).length = c.subSessions.length := beq_iff_eq.mp hall
+            refine ⟨rfl, fun _ ht hc hr ho => ⟨(ht hc hr ho).1, Or.inr (Or.inr (Or.inr rfl))⟩, ?_,
+              by rintro _ (h | h) <;> cases h⟩
+            intro k idx hd; injection hd with hk hidx_eq; subst hk hidx_eq
+            exact ⟨settledSlots_nodup _ _, settledSlots_lt _ _, Nat.le_of_eq heq.symm⟩
+      · rw [show recordTerminalWaitOpen c ss s = (c, .alreadyReported) by
+          unfold recordTerminalWaitOpen; rw [hp, hfnd, hfc]; rfl]
+        exact ⟨rfl, fun _ h => h, nofun, by rintro _ (h | h) <;> cases h⟩
 
 private theorem foldRecordWaitOpen_shape (ss : List SubSession) (settled : List SubSession) :
     ∀ (acc : WorkerState.SweepAcc),

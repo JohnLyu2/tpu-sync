@@ -90,6 +90,17 @@ def completeTrace (n : Nat) : List Ev :=
     [.beginPull, .sendStart, .recvPullReply true] ++
       ((List.range n).map singleLayerEvs).flatten ++ [.sendPublish, .recvPublish]
 
+private def activeSend (n m : Nat) : Send :=
+  { numLayers := n, life := { inFlight := 1, draining := false, done := false, statusOk := true, hasStaging := true },
+    pullStarted := true, started := true, d2hPending := false, d2hIssued := m, d2hReady := m, d2hRetired := m,
+    queued := m + 1, woken := m, pooled := 0, h2hIssued := m, chaining := 0, h2hRetired := m, h2hOk := m,
+    published := none, underflow := false }
+
+private def activeRecv (n m : Nat) : Recv :=
+  { numLayers := n, life := { inFlight := 0, draining := false, done := false, statusOk := true, hasStaging := true },
+    issued := m, ready := m, completed := m, layersAccounted := m, published := none,
+    pushes := 0, pullPending := false, pending := 0, retired := m }
+
 private structure PrefixDone (n ks kr m : Nat) (s : BoundedPipeline) : Prop where
   inv : Inv s
   n_eq : s.pipe.numLayers = n
@@ -97,21 +108,14 @@ private structure PrefixDone (n ks kr m : Nat) (s : BoundedPipeline) : Prop wher
   recvSlots : s.recvMgr.numSlots = kr
   sendState :
     if m < n then
-      s.pipe.send =
-        { numLayers := n, life := { inFlight := 1, draining := false, done := false, statusOk := true, hasStaging := true },
-          pullStarted := true, started := true, d2hPending := false, d2hIssued := m, d2hReady := m, d2hRetired := m,
-          queued := m + 1, woken := m, pooled := 0, h2hIssued := m, chaining := 0, h2hRetired := m, h2hOk := m,
-          published := none, underflow := false } ∧
+      s.pipe.send = activeSend n m ∧
       s.sendLoop = .nextIter ∧ s.sendMgr.leases = [] ∧ s.sendMgr.shutdown = false
     else
       s.pipe.send.life.done = true ∧ s.pipe.send.life.statusOk = true ∧
       s.pipe.send.life.hasStaging = false ∧ s.pipe.send.published = none
   recvState :
     if m < n then
-      s.pipe.recv =
-        { numLayers := n, life := { inFlight := 0, draining := false, done := false, statusOk := true, hasStaging := true },
-          issued := m, ready := m, completed := m, layersAccounted := m, published := none,
-          pushes := 0, pullPending := false, pending := 0, retired := m } ∧
+      s.pipe.recv = activeRecv n m ∧
       s.activeStreams = 0 ∧ s.recvMgr.leases = [] ∧ s.recvMgr.shutdown = false
     else
       s.pipe.recv.life.done = true ∧ s.pipe.recv.life.statusOk = true ∧
@@ -161,10 +165,14 @@ private theorem prefixDone_zero {n ks kr : Nat} (hn : 0 < n) :
       Lifecycle.beginOp, Lifecycle.endOpLocked, Lifecycle.settleLocked,
       StagingLayerManager.sync, StagingLayerManager.init, hn, hne0]
   exact ⟨_, heval, ⟨runFrom_inv (inv_init n ks kr) heval, rfl, rfl, rfl,
-    by simp [hn], by simp [hn], fun i hi => by simp [hi]⟩⟩
+    by simp [hn, activeSend], by simp [hn, activeRecv], fun i hi => by simp [hi]⟩⟩
 
-local macro "simp_send_layer" "[" extra:Lean.Parser.Tactic.simpLemma,* "]" : conv =>
-  `(conv| simp [sendLayerEvs, System.runFrom, sys, step, pipeStep, syncPipe, withSlot,
+@[simp] private theorem sync_self (lf : Lifecycle) (m : StagingLayerManager) :
+    StagingLayerManager.sync lf lf m = m := by
+  unfold StagingLayerManager.sync; cases lf.draining <;> cases lf.done <;> rfl
+
+local macro "simp_send_layer" "[" extra:Lean.Parser.Tactic.simpLemma,* "]" : tactic =>
+  `(tactic| simp [sendLayerEvs, System.runFrom, sys, step, pipeStep, syncPipe, withSlot,
       sendAcquireBegin, sendAcquireDone, sendD2hBegin, sendD2hIssue, d2hReady, sendWake, sendH2hIssue, h2hDone,
       Pipeline.step, Pipeline.sendStep, Pipeline.d2hReady, Pipeline.h2hDone,
       Send.step, Send.d2hBegin, Send.d2hIssue, Send.markD2hReady, Send.d2hEnd, Send.wake, Send.h2hIssue,
@@ -173,88 +181,154 @@ local macro "simp_send_layer" "[" extra:Lean.Parser.Tactic.simpLemma,* "]" : con
       StagingLayerManager.sync, StagingLayerManager.releaseSync, StagingLayerManager.doShutdown,
       StagingLayerManager.releaseAll, StagingLayerManager.release, StagingLayerManager.lookup, $extra,*])
 
-local macro "simp_recv_layer" "[" extra:Lean.Parser.Tactic.simpLemma,* "]" : conv =>
-  `(conv| simp [recvLayerEvs, System.runFrom, sys, step, pipeStep, syncPipe, withSlot, withSlotOpt,
+local macro "simp_recv_layer" "[" extra:Lean.Parser.Tactic.simpLemma,* "]" : tactic =>
+  `(tactic| simp [recvLayerEvs, System.runFrom, sys, step, pipeStep, syncPipe, withSlot, withSlotOpt,
       recvAcquireBegin, recvAcquireWait, recvAcquireFinish, recvPushBegin, land, h2dBegin, recvPushEnd, h2dIssue, h2dReady, h2dDone,
       Pipeline.step, Pipeline.recvStep, Pipeline.land, Pipeline.h2dBegin, Pipeline.h2dIssue, Pipeline.h2dReady,
       Recv.step, Recv.pushBegin, Recv.pushEnd, Recv.h2dBegin, Recv.h2dIssue, Recv.netAccount, Recv.networkCompleted,
       Recv.h2dReady, Recv.h2dDone, Lifecycle.beginOp, Lifecycle.finishOnceLocked, Lifecycle.finishLocked,
-      Lifecycle.endOpLocked, Lifecycle.settleLocked, StagingLayerManager.sync, StagingLayerManager.releaseSync,
+      Lifecycle.endOpLocked, Lifecycle.settleLocked, sync_self, StagingLayerManager.sync, StagingLayerManager.releaseSync,
       StagingLayerManager.doShutdown, StagingLayerManager.releaseAll, StagingLayerManager.release, StagingLayerManager.lookup, $extra,*])
 
-set_option hygiene false in
-local macro "eval_single_layer" n_tm:term "," "[" extra:Lean.Parser.Tactic.simpLemma,* "]" : tactic =>
-  `(tactic| (
-    have hevalS : (sys $n_tm ks kr).runFrom s (sendLayerEvs l) = (sys $n_tm ks kr).runFrom s (sendLayerEvs l) := rfl
-    conv at hevalS => rhs; simp_send_layer [hsend, hloop, hp.n_eq, hacqS, hlkS₁, hsltS, hrelS₁, hphbm_l,
-      hchk_d2h, hchk_h2h, hset_d2hL, hset_pstag, hset_pslots, $extra,*]
-    rcases (⟨_, hevalS, rfl⟩ : ∃ m, (sys $n_tm ks kr).runFrom s (sendLayerEvs l) = some m ∧ m = _) with ⟨s_mid, hevalS_k, hmid⟩
-    clear hevalS
-    have hevalR : (sys $n_tm ks kr).runFrom s_mid (recvLayerEvs l) = (sys $n_tm ks kr).runFrom s_mid (recvLayerEvs l) := rfl
-    conv at hevalR => rhs; rw [hmid]; simp_recv_layer [hrecv, hact0, hacqR, hlkR₁, hsltR, hrelR₁,
-      hchk_land, hchk_clm, hchk_pend, hchk_iss, hchk_rdy, hchk_ph,
-      hset_landL, hset_pendL, hset_issL, hset_rdyL, hset_phL, hset_wireB, hset_wireP, hset_dstag, hset_dslots, $extra,*]
-    have heval := (sys $n_tm ks kr).runFrom_append (sendLayerEvs l) (recvLayerEvs l) hevalS_k hevalR
-    exact ⟨_, heval, ⟨runFrom_inv hinv heval, rfl, hp.sendSlots, hp.recvSlots,
-      by simp [$extra,*], by simp [$extra,*], fun i hi => by simpa [List.set_set] using hchk_next i hi⟩⟩))
+private def sendAfter (n l : Nat) (last : Bool) : Send :=
+  if last then
+    { activeSend n (l + 1) with
+      life := { inFlight := 0, draining := true, done := true, statusOk := true, hasStaging := false },
+      queued := l + 1 }
+  else activeSend n (l + 1)
 
-private theorem prefixDone_step {n ks kr l : Nat} {s : BoundedPipeline}
-    (hlt : l < n) (hks : 0 < ks) (hkr : 0 < kr) (hp : PrefixDone n ks kr l s) :
-    ∃ s', (sys n ks kr).runFrom s (singleLayerEvs l) = some s' ∧ PrefixDone n ks kr (l + 1) s' := by
+private def recvAfter (n l : Nat) (last : Bool) : Recv :=
+  if last then
+    { activeRecv n (l + 1) with
+      life := { inFlight := 0, draining := true, done := true, statusOk := true, hasStaging := false },
+      netIssued := true }
+  else activeRecv n (l + 1)
+
+private def sendMidState (n l slotS : Nat) (restS : List Nat) (last : Bool) (s : BoundedPipeline) :
+    BoundedPipeline :=
+  { s with
+    pipe := { s.pipe with
+      send := sendAfter n l last,
+      prefillStaging := s.pipe.prefillStaging.set l (.kv l),
+      wire := s.pipe.wire.set l (.kv l),
+      d2hReadyL := s.pipe.d2hReadyL.set l true,
+      h2hRetiredL := s.pipe.h2hRetiredL.set l true },
+    sendMgr := { numSlots := s.sendMgr.numSlots, free := restS ++ [slotS], leases := [], shutdown := last },
+    prefillSlots := s.prefillSlots.set slotS (.kv l),
+    wireB := s.wireB.set l (.kv l),
+    sendLoop := .nextIter }
+
+private def recvEndState (n l slotR : Nat) (restR : List Nat) (last : Bool) (m : BoundedPipeline) :
+    BoundedPipeline :=
+  { m with
+    pipe := { m.pipe with
+      recv := recvAfter n l last,
+      decodeStaging := m.pipe.decodeStaging.set l (.kv l),
+      decodeHbm := m.pipe.decodeHbm.set l (.kv l),
+      landedL := m.pipe.landedL.set l true,
+      claimedL := m.pipe.claimedL.set l true,
+      h2dPendingL := (m.pipe.h2dPendingL.set l true).set l false,
+      h2dIssuedL := m.pipe.h2dIssuedL.set l true,
+      h2dReadyL := m.pipe.h2dReadyL.set l true },
+    recvMgr := { numSlots := m.recvMgr.numSlots, free := restR ++ [slotR], leases := [], shutdown := last },
+    decodeSlots := m.decodeSlots.set slotR (.kv l),
+    decodeHbmB := m.decodeHbmB.set l (.kv l),
+    recvPhaseL := (((((m.recvPhaseL.set l (.waiting false)).set l .leasedInAcquire).set l .leasedForStream).set l .h2dPending).set l .h2dRunning).set l .h2dRetired,
+    activeStreams := 0 }
+
+private theorem runFrom_sendLayer {n ks kr l : Nat} {s : BoundedPipeline}
+    (hlt : l < n) (hks : 0 < ks) (hp : PrefixDone n ks kr l s) :
+    ∃ slotS restS,
+      (sys n ks kr).runFrom s (sendLayerEvs l) =
+        some (sendMidState n l slotS restS (decide (l + 1 = n)) s) := by
   have hinv := hp.inv
   have hpS := hp.sendState; simp only [hlt, ↓reduceIte] at hpS
   rcases hpS with ⟨hsend, hloop, hsleases, hsshut⟩
-  have hpR := hp.recvState; simp only [hlt, ↓reduceIte] at hpR
-  rcases hpR with ⟨hrecv, hact0, hrleases, hrshut⟩
-  obtain ⟨hchk_d2h, hchk_h2h, hchk_land, hchk_clm, hchk_pend, hchk_iss, hchk_rdy, hchk_ph⟩ := hp.checklists l hlt
-  simp only [Nat.lt_irrefl, decide_false, ↓reduceIte] at hchk_d2h hchk_h2h hchk_land hchk_clm hchk_iss hchk_rdy hchk_ph
-  obtain ⟨slotS, restS, hacqS, hlkS₁, hsltS, hrelS₁⟩ :=
+  obtain ⟨hchk_d2h, hchk_h2h, _, _, _, _, _, _⟩ := hp.checklists l hlt
+  simp only [Nat.lt_irrefl, decide_false] at hchk_d2h hchk_h2h
+  obtain ⟨slotS, restS, hacqS, _, hsltS, _⟩ :=
     lease_cycle_of_nil hinv.sendSide.mgrInv hinv.sendSide.lenSlots hsleases hsshut (hp.sendSlots ▸ hks) l
-  obtain ⟨slotR, restR, hacqR, hlkR₁, hsltR, hrelR₁⟩ :=
-    lease_cycle_of_nil hinv.recvSide.mgrInv hinv.recvSide.lenSlots hrleases hrshut (hp.recvSlots ▸ hkr) l
   have hrec_f : s.pipe.reclaimed = false := by
     cases hr : s.pipe.reclaimed
     · rfl
-    · have := hinv.pipeInv.reclaimed_done hr; simp [hsend] at this
+    · have := hinv.pipeInv.reclaimed_done hr; simp [hsend, activeSend] at this
   have hphbm_l : s.pipe.prefillHbm[l]? = some (.kv l) := by
     have hl : l < s.pipe.prefillHbm.length := by
       rw [hinv.pipeInv.phbm_good hrec_f, Pipeline.good, List.length_map, List.length_range, hp.n_eq]; exact hlt
     have hd := Pipeline.good_getD hlt
     rw [← hp.n_eq, ← hinv.pipeInv.phbm_good hrec_f, List.getD_eq_getElem?_getD, List.getElem?_eq_getElem hl] at hd
     rw [List.getElem?_eq_getElem hl]; simpa using hd
-  have hset_d2hL := set_self_of_some hchk_d2h; have hset_h2hL := set_self_of_some hchk_h2h
-  have hset_landL := set_self_of_some hchk_land; have hset_clmL := set_self_of_some hchk_clm
-  have hset_pendL := set_self_of_some hchk_pend; have hset_issL := set_self_of_some hchk_iss
-  have hset_rdyL := set_self_of_some hchk_rdy; have hset_phL := set_self_of_some hchk_ph
-  have hset_wireB : ∀ v, (s.wireB.set l v)[l]? = some v :=
-    fun _ => List.getElem?_set_self (by rw [hinv.wireEq, hinv.pipeInv.len_wire, hp.n_eq]; exact hlt)
-  have hset_wireP : ∀ v, (s.pipe.wire.set l v)[l]? = some v :=
-    fun _ => List.getElem?_set_self (by rw [hinv.pipeInv.len_wire, hp.n_eq]; exact hlt)
+  have hset_d2hL := set_self_of_some hchk_d2h
   have hset_pstag : ∀ v, (s.pipe.prefillStaging.set l v)[l]? = some v :=
     fun _ => List.getElem?_set_self (by rw [hinv.pipeInv.len_pstaging, hp.n_eq]; exact hlt)
-  have hset_dstag : ∀ v, (s.pipe.decodeStaging.set l v)[l]? = some v :=
-    fun _ => List.getElem?_set_self (by rw [hinv.pipeInv.len_dstaging, hp.n_eq]; exact hlt)
-  have hset_pslots : ∀ v, (s.prefillSlots.set slotS v)[slotS]? = some v := fun _ => List.getElem?_set_self hsltS
-  have hset_dslots : ∀ v, (s.decodeSlots.set slotR v)[slotR]? = some v := fun _ => List.getElem?_set_self hsltR
-  have hchk_next : ∀ i : Nat, i < n →
-      (s.pipe.d2hReadyL.set l true)[i]? = some (decide (i < l + 1)) ∧
-      (s.pipe.h2hRetiredL.set l true)[i]? = some (decide (i < l + 1)) ∧
-      (s.pipe.landedL.set l true)[i]? = some (decide (i < l + 1)) ∧
-      (s.pipe.claimedL.set l true)[i]? = some (decide (i < l + 1)) ∧
-      (s.pipe.h2dPendingL.set l false)[i]? = some false ∧
-      (s.pipe.h2dIssuedL.set l true)[i]? = some (decide (i < l + 1)) ∧
-      (s.pipe.h2dReadyL.set l true)[i]? = some (decide (i < l + 1)) ∧
-      (s.recvPhaseL.set l .h2dRetired)[i]? = some (if i < l + 1 then .h2dRetired else .idle) := by
-    intro i hi; by_cases hil : i = l
-    · subst hil; simp [hset_d2hL, hset_h2hL, hset_landL, hset_clmL, hset_pendL, hset_issL, hset_rdyL, hset_phL]
-    · obtain ⟨c1, c2, c3, c4, c5, c6, c7, c8⟩ := hp.checklists i hi
-      simp [List.getElem?_set_ne (Ne.symm hil), show (i < l + 1) ↔ (i < l) by omega, c1, c2, c3, c4, c5, c6, c7, c8]
+  refine ⟨slotS, restS, ?_⟩
   by_cases hlt1 : l + 1 < n
   · have hneq1 : l + 1 ≠ n := by omega
-    eval_single_layer n, [hlt, hlt1, hneq1, hsshut, hrshut]
+    simp_send_layer [sendMidState, sendAfter, activeSend, List.getD_eq_getElem?_getD,
+      hsend, hloop, hp.n_eq, hacqS, hsltS, hphbm_l, hchk_d2h, hchk_h2h, hset_d2hL, hset_pstag,
+      hlt, hlt1, hneq1, hsshut]
   · have heq1 : l + 1 = n := by omega
     subst heq1
-    eval_single_layer (l + 1), []
+    simp_send_layer [sendMidState, sendAfter, activeSend, List.getD_eq_getElem?_getD,
+      hsend, hloop, hp.n_eq, hacqS, hsltS, hphbm_l, hchk_d2h, hchk_h2h, hset_d2hL, hset_pstag]
+
+private theorem runFrom_recvLayer {n ks kr l slotS : Nat} {restS : List Nat} {s : BoundedPipeline}
+    (hlt : l < n) (hkr : 0 < kr) (hp : PrefixDone n ks kr l s) :
+    let m := sendMidState n l slotS restS (decide (l + 1 = n)) s
+    ∃ slotR restR,
+      (sys n ks kr).runFrom m (recvLayerEvs l) =
+        some (recvEndState n l slotR restR (decide (l + 1 = n)) m) := by
+  dsimp only
+  have hinv := hp.inv
+  have hpR := hp.recvState; simp only [hlt, ↓reduceIte] at hpR
+  rcases hpR with ⟨hrecv, hact0, hrleases, hrshut⟩
+  obtain ⟨_, _, hchk_land, hchk_clm, hchk_pend, hchk_iss, hchk_rdy, hchk_ph⟩ := hp.checklists l hlt
+  simp only [Nat.lt_irrefl, decide_false, ↓reduceIte] at hchk_land hchk_clm hchk_iss hchk_rdy hchk_ph
+  obtain ⟨slotR, restR, hacqR, _, hsltR, _⟩ :=
+    lease_cycle_of_nil hinv.recvSide.mgrInv hinv.recvSide.lenSlots hrleases hrshut (hp.recvSlots ▸ hkr) l
+  have hset_landL := set_self_of_some hchk_land
+  have hset_pendL := set_self_of_some hchk_pend
+  have hset_issL := set_self_of_some hchk_iss
+  have hset_rdyL := set_self_of_some hchk_rdy
+  have hset_phL := set_self_of_some hchk_ph
+  have hwireB : (s.wireB.set l (.kv l))[l]? = some (.kv l) :=
+    List.getElem?_set_self (by rw [hinv.wireEq, hinv.pipeInv.len_wire, hp.n_eq]; exact hlt)
+  have hwireP : (s.pipe.wire.set l (.kv l))[l]? = some (.kv l) :=
+    List.getElem?_set_self (by rw [hinv.pipeInv.len_wire, hp.n_eq]; exact hlt)
+  have hset_dstag : ∀ v, (s.pipe.decodeStaging.set l v)[l]? = some v :=
+    fun _ => List.getElem?_set_self (by rw [hinv.pipeInv.len_dstaging, hp.n_eq]; exact hlt)
+  refine ⟨slotR, restR, ?_⟩
+  by_cases hlt1 : l + 1 < n
+  · have hneq1 : l + 1 ≠ n := by omega
+    simp_recv_layer [sendMidState, recvEndState, recvAfter, activeRecv, List.getD_eq_getElem?_getD, List.set_set,
+      hrecv, hact0, hacqR, hsltR, hwireB, hwireP, hchk_land, hchk_clm, hchk_rdy, hchk_ph,
+      hset_landL, hset_pendL, hset_issL, hset_rdyL, hset_phL, hset_dstag, hlt, hneq1, hrshut]
+  · have heq1 : l + 1 = n := by omega
+    subst heq1
+    simp_recv_layer [sendMidState, recvEndState, recvAfter, activeRecv, List.getD_eq_getElem?_getD, List.set_set,
+      hrecv, hact0, hacqR, hsltR, hwireB, hwireP, hchk_land, hchk_clm, hchk_rdy, hchk_ph,
+      hset_landL, hset_pendL, hset_issL, hset_rdyL, hset_phL, hset_dstag]
+
+private theorem prefixDone_step {n ks kr l : Nat} {s : BoundedPipeline}
+    (hlt : l < n) (hks : 0 < ks) (hkr : 0 < kr) (hp : PrefixDone n ks kr l s) :
+    ∃ s', (sys n ks kr).runFrom s (singleLayerEvs l) = some s' ∧ PrefixDone n ks kr (l + 1) s' := by
+  obtain ⟨slotS, restS, hevalS⟩ := runFrom_sendLayer hlt hks hp
+  obtain ⟨slotR, restR, hevalR⟩ := runFrom_recvLayer (slotS := slotS) (restS := restS) hlt hkr hp
+  have heval := (sys n ks kr).runFrom_append (sendLayerEvs l) (recvLayerEvs l) hevalS hevalR
+  refine ⟨_, heval, ⟨runFrom_inv hp.inv heval, hp.n_eq, hp.sendSlots, hp.recvSlots, ?_, ?_, ?_⟩⟩
+  · by_cases hlt1 : l + 1 < n <;>
+      simp [recvEndState, sendMidState, sendAfter, activeSend, hlt1, show (l + 1 = n) ↔ ¬ (l + 1 < n) by omega]
+  · by_cases hlt1 : l + 1 < n <;>
+      simp [recvEndState, recvAfter, activeRecv, hlt1, show (l + 1 = n) ↔ ¬ (l + 1 < n) by omega]
+  · intro i hi
+    obtain ⟨c1, c2, c3, c4, c5, c6, c7, c8⟩ := hp.checklists i hi
+    by_cases hil : i = l
+    · subst hil
+      simp [recvEndState, sendMidState, List.set_set,
+        set_self_of_some c1, set_self_of_some c2, set_self_of_some c3, set_self_of_some c4,
+        set_self_of_some c5, set_self_of_some c6, set_self_of_some c7, set_self_of_some c8]
+    · simp [recvEndState, sendMidState, List.set_set, List.getElem?_set_ne (Ne.symm hil),
+        show (i < l + 1) ↔ (i < l) by omega, c1, c2, c3, c4, c5, c6, c7, c8]
 
 private theorem prefixDone_all {n ks kr : Nat} (hn : 0 < n) (hks : 0 < ks) (hkr : 0 < kr) :
     ∀ m : Nat, m ≤ n →

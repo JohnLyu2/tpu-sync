@@ -29,7 +29,8 @@ def drainRank (s : BoundedPipeline) : Nat := sendDrainRank s + recvDrainRank s
 private theorem mk_send_drain {s : BoundedPipeline} (e : Ev) {s' : BoundedPipeline}
     (hst : step s e = some s') (hrk : sendDrainRank s' < sendDrainRank s)
     (hdr : s'.pipe.send.life.draining = true := by
-      simp_all [syncPipe, Send.finish, Lifecycle.finishOnceLocked])
+      simp [syncPipe, Send.endOp_draining, Send.cancel, Send.finish,
+            Lifecycle.finishOnceLocked, Lifecycle.finishLocked, *])
     (hrecv : s'.pipe.recv = s.pipe.recv := by rfl)
     (hph : s'.recvPhaseL = s.recvPhaseL := by rfl) :
     ∃ e s', step s e = some s' ∧ s'.pipe.send.life.draining = true ∧
@@ -40,13 +41,67 @@ private theorem mk_send_drain {s : BoundedPipeline} (e : Ev) {s' : BoundedPipeli
 private theorem mk_recv_drain {s : BoundedPipeline} (e : Ev) {s' : BoundedPipeline}
     (hst : step s e = some s') (hrk : recvDrainRank s' < recvDrainRank s)
     (hdr : s'.pipe.recv.life.draining = true := by
-      simp_all [syncPipe, Lifecycle.finishLocked_draining])
+      simp [syncPipe, Lifecycle.finishLocked_draining, *])
     (hsend : s'.pipe.send = s.pipe.send := by rfl)
     (hlp : s'.sendLoop = s.sendLoop := by rfl) :
     ∃ e s', step s e = some s' ∧ s'.pipe.recv.life.draining = true ∧
       s'.pipe.send = s.pipe.send ∧ s'.sendLoop = s.sendLoop ∧
       recvDrainRank s' < recvDrainRank s :=
   ⟨e, s', hst, hdr, hsend, hlp, hrk⟩
+
+private theorem drain_send_h2h_step {s : BoundedPipeline} (h : Inv s)
+    (hdr : s.pipe.send.life.draining = true)
+    (hif : 0 < s.pipe.send.life.inFlight)
+    (hdp_f : s.pipe.send.d2hPending = false)
+    (hex_of_lt : s.pipe.send.d2hIssued < s.pipe.numLayers → s.sendLoop = .exited)
+    (hnrd : ¬ s.pipe.send.d2hReady < s.pipe.send.d2hIssued)
+    (hnret : ¬ s.pipe.send.d2hRetired < s.pipe.send.d2hReady) :
+    ∃ e s', step s e = some s' ∧ s'.pipe.send.life.draining = true ∧
+      s'.pipe.recv = s.pipe.recv ∧ s'.recvPhaseL = s.recvPhaseL ∧
+      sendDrainRank s' < sendDrainRank s := by
+  have hp := h.pipeInv
+  have hacc := hp.send.accounted; unfold Send.Accounted at hacc
+  have hcnt := hp.send.counters; unfold Send.CountersOrdered at hcnt
+  have hsn := hp.n_send
+  by_cases hwk : s.pipe.send.woken < s.pipe.send.queued
+  · by_cases hwi : s.pipe.send.woken < s.pipe.send.d2hIssued
+    · have hwr : s.pipe.send.woken < s.pipe.send.d2hReady := by omega
+      have hwl := all_true_lt_of_countTrue hp.d2hReady_lt
+        (by rw [hp.cnt_d2hReady]; omega) s.pipe.send.woken hwi
+      exact mk_send_drain (.sendWake true)
+        (by simp [step, pipeStep, sendWake, hwl, Pipeline.step, Pipeline.sendStep,
+                  Send.step, Send.wake, hwk, hwr, hdr]; rfl)
+        (by simp only [sendDrainRank, Send.drainRank_endOp]; simp [Send.drainRank]; omega)
+    · have hex := hex_of_lt (by omega)
+      have hwr : ¬ s.pipe.send.woken < s.pipe.send.d2hReady := by omega
+      have hle : s.pipe.send.d2hIssued ≤ s.pipe.send.woken := by omega
+      exact mk_send_drain (.sendWake false)
+        (by simp [step, pipeStep, sendWake, hex, hwk, hdp_f, hle, Pipeline.step,
+                  Pipeline.sendStep, Send.step, Send.wake, hwr, hdr]; rfl)
+        (by simp only [sendDrainRank, Send.drainRank_endOp, Send.finish,
+                       Lifecycle.finishOnceLocked, hdr]
+            simp [Send.drainRank, hex]; omega)
+  · by_cases hpool : 0 < s.pipe.send.pooled
+    · exact mk_send_drain .sendH2hIssue
+        (by simp [step, pipeStep, sendH2hIssue, Pipeline.step, Pipeline.sendStep, Send.step,
+                  Send.h2hIssue, show s.pipe.send.pooled ≠ 0 by omega,
+                  Lifecycle.beginOp_of_draining hdr, hdr]; rfl)
+        (by simp only [sendDrainRank, Send.drainRank_endOp]; simp [Send.drainRank]; omega)
+    · by_cases hch : 0 < s.pipe.send.chaining
+      · exact mk_send_drain .sendNext
+          (by simp [step, pipeStep, Pipeline.step, Pipeline.sendStep, Send.step, Send.sendNext,
+                    show s.pipe.send.chaining ≠ 0 by omega,
+                    Send.trySendNext_of_draining (s := { s.pipe.send with chaining := s.pipe.send.chaining - 1 }) hdr]; rfl)
+          (by simp only [syncPipe, sendDrainRank, Send.drainRank_endOp]; simp [Send.drainRank]; omega)
+      · have hh2h : s.pipe.send.h2hRetired < s.pipe.send.h2hIssued := by simp [hdp_f] at hacc; omega
+        obtain ⟨l, hl, hf⟩ := hp.chk_h2hRetired.exists_false (by omega) hh2h
+        exact mk_send_drain (.h2hDone l false)
+          (by simp [step, pipeStep, h2hDone, Pipeline.step, Pipeline.h2hDone, hl, hf,
+                    Send.step, Send.h2hDone, hh2h]; rfl)
+          (by simp only [sendDrainRank,
+                Send.finish_of_draining false (s := { s.pipe.send with h2hRetired := s.pipe.send.h2hRetired + 1 }) hdr,
+                Send.drainRank_endOp]; simp [Send.drainRank]; omega)
+          (by simp [Send.finish_of_draining false (s := { s.pipe.send with h2hRetired := s.pipe.send.h2hRetired + 1 }) hdr, hdr])
 
 theorem drain_send_step {s : BoundedPipeline} (h : Inv s)
     (hdr : s.pipe.send.life.draining = true) (hnd : s.pipe.send.life.done = false) :
@@ -118,45 +173,7 @@ theorem drain_send_step {s : BoundedPipeline} (h : Inv s)
             · exact mk_send_drain .sendD2hEnd
                 (by simp [step, pipeStep, Pipeline.step, Pipeline.sendStep, Send.step, Send.d2hEnd, hret]; rfl)
                 (by simp only [syncPipe, sendDrainRank, Send.drainRank_endOp]; simp [Send.drainRank]; omega)
-            · by_cases hwk : s.pipe.send.woken < s.pipe.send.queued
-              · by_cases hwi : s.pipe.send.woken < s.pipe.send.d2hIssued
-                · have hwr : s.pipe.send.woken < s.pipe.send.d2hReady := by omega
-                  have hwl := all_true_lt_of_countTrue hp.d2hReady_lt
-                    (by rw [hp.cnt_d2hReady]; omega) s.pipe.send.woken hwi
-                  exact mk_send_drain (.sendWake true)
-                    (by simp [step, pipeStep, sendWake, hwl, Pipeline.step, Pipeline.sendStep,
-                              Send.step, Send.wake, hwk, hwr, hdr]; rfl)
-                    (by simp only [sendDrainRank, Send.drainRank_endOp]; simp [Send.drainRank]; omega)
-                · have hex := hex_of_lt (by omega)
-                  have hwr : ¬ s.pipe.send.woken < s.pipe.send.d2hReady := by omega
-                  have hle : s.pipe.send.d2hIssued ≤ s.pipe.send.woken := by omega
-                  exact mk_send_drain (.sendWake false)
-                    (by simp [step, pipeStep, sendWake, hex, hwk, hdp_f, hle, Pipeline.step,
-                              Pipeline.sendStep, Send.step, Send.wake, hwr, hdr]; rfl)
-                    (by simp only [sendDrainRank, Send.drainRank_endOp, Send.finish,
-                                   Lifecycle.finishOnceLocked, hdr]
-                        simp [Send.drainRank, hex]; omega)
-              · by_cases hpool : 0 < s.pipe.send.pooled
-                · exact mk_send_drain .sendH2hIssue
-                    (by simp [step, pipeStep, sendH2hIssue, Pipeline.step, Pipeline.sendStep, Send.step,
-                              Send.h2hIssue, show s.pipe.send.pooled ≠ 0 by omega,
-                              Lifecycle.beginOp_of_draining hdr, hdr]; rfl)
-                    (by simp only [sendDrainRank, Send.drainRank_endOp]; simp [Send.drainRank]; omega)
-                · by_cases hch : 0 < s.pipe.send.chaining
-                  · exact mk_send_drain .sendNext
-                      (by simp [step, pipeStep, Pipeline.step, Pipeline.sendStep, Send.step, Send.sendNext,
-                                show s.pipe.send.chaining ≠ 0 by omega,
-                                Send.trySendNext_of_draining (s := { s.pipe.send with chaining := s.pipe.send.chaining - 1 }) hdr]; rfl)
-                      (by simp only [syncPipe, sendDrainRank, Send.drainRank_endOp]; simp [Send.drainRank]; omega)
-                  · have hh2h : s.pipe.send.h2hRetired < s.pipe.send.h2hIssued := by simp [hdp_f] at hacc; omega
-                    obtain ⟨l, hl, hf⟩ := hp.chk_h2hRetired.exists_false (by omega) hh2h
-                    exact mk_send_drain (.h2hDone l false)
-                      (by simp [step, pipeStep, h2hDone, Pipeline.step, Pipeline.h2hDone, hl, hf,
-                                Send.step, Send.h2hDone, hh2h]; rfl)
-                      (by simp only [sendDrainRank,
-                            Send.finish_of_draining false (s := { s.pipe.send with h2hRetired := s.pipe.send.h2hRetired + 1 }) hdr,
-                            Send.drainRank_endOp]; simp [Send.drainRank]; omega)
-                      (by simp [Send.finish_of_draining false (s := { s.pipe.send with h2hRetired := s.pipe.send.h2hRetired + 1 }) hdr, hdr])
+            · exact drain_send_h2h_step h hdr hif hdp_f hex_of_lt hrd hret
 
 theorem drain_recv_step {s : BoundedPipeline} (h : Inv s)
     (hdr : s.pipe.recv.life.draining = true) (hnd : s.pipe.recv.life.done = false) :

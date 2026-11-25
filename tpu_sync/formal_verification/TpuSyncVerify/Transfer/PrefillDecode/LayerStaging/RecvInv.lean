@@ -285,8 +285,10 @@ private theorem acquirePhase_preserves_recv {s s' : BoundedPipeline} {l : Nat}
     (hLandL : s'.pipe.landedL = s.pipe.landedL := by rfl)
     (hN : s'.pipe.numLayers = s.pipe.numLayers := by rfl)
     (hSlots : s'.decodeSlots = s.decodeSlots := by rfl) : RecvSideInv s' := by
-  have hRetSame : isRetiredPhase newP = isRetiredPhase oldP := by
-    cases oldP <;> cases newP <;> simp_all [isRetiredPhase]
+  have hRetF : ∀ p, p ≠ .h2dRetired → isRetiredPhase p = false := by
+    rintro (_ | _) h <;> first | rfl | exact absurd rfl h
+  have hRetSame : isRetiredPhase newP = isRetiredPhase oldP :=
+    (hRetF newP hNewNRet).trans (hRetF oldP hOldNRet).symm
   have hnp : s.pipe.h2dPendingL[l]? ≠ some true := fun ht =>
     hOldNP (Option.some.inj (hph.symm.trans ((hr.pendingPhase l).mp ht)))
   have hni : s.pipe.h2dIssuedL[l]? ≠ some true := fun ht =>
@@ -302,159 +304,330 @@ private theorem acquirePhase_preserves_recv {s s' : BoundedPipeline} {l : Nat}
     (fun hl => absurd hl hNotLand) (fun _ hl _ => absurd hl hNotLand)
     (fun _ _ => by rw [hPendEq]) (fun _ _ => by rw [hIssEq]) hSlots hLandL hRdyEq hN
 
+private theorem step_recvAcquireBegin {s s' : BoundedPipeline} {l : Nat}
+    (hr : RecvSideInv s) (hst : step s (.recvAcquireBegin l) = some s') : RecvSideInv s' := by
+  simp only [step, recvAcquireBegin] at hst
+  have hbegin : ∀ (hadLease : Bool) (oldP : RecvLayerPhase),
+      s.recvPhaseL[l]? = some oldP → isAcquiringPhase oldP = false →
+      ownsRecvSlot (.waiting hadLease) = ownsRecvSlot oldP →
+      oldP ≠ .h2dPending → oldP ≠ .h2dRunning → oldP ≠ .h2dRetired →
+      s.pipe.landedL[l]? ≠ some true →
+      ((Pipeline.step s.pipe (.recv .pushBegin)).map fun p =>
+        { s with pipe := p, recvPhaseL := s.recvPhaseL.set l (.waiting hadLease) }) = some s' →
+      RecvSideInv s' := by
+    intro hadLease oldP hph hold hown hnp hnr hnret hNotLand hmap
+    simp only [Pipeline.step, Pipeline.recvStep, Recv.step, Recv.pushBegin, Option.map_eq_some_iff] at hmap
+    rcases hmap with ⟨_, ⟨_, ⟨_, hlf, rfl⟩, rfl⟩, rfl⟩
+    obtain ⟨hd_f, hdr_f, rfl⟩ := beginOp_eq hlf
+    have hcnt := countPred_set_true (p := isAcquiringPhase) hph (newV := .waiting hadLease) hold rfl
+    have hlt_l := lt_length_of_getElem?_eq hph
+    exact acquirePhase_preserves_recv hr hph rfl hnp hnr hnret nofun nofun nofun hNotLand
+      (hr.pool.activeOp hdr_f hd_f hd_f fun u => by
+        by_cases hu : u = l
+        · subst hu; simp [recvOwnsSlot, List.getElem?_set_self hlt_l, hph, hown]
+        · simp [recvOwnsSlot, List.getElem?_set_ne (Ne.symm hu)])
+      (fun _ => hd_f) (fun _ _ _ => rfl) (by simp [hr.pushesEq, hcnt]; omega) hr.zeroSlots
+  cases hph : s.recvPhaseL[l]? with
+  | none => simp [hph] at hst
+  | some ph =>
+    cases ph with
+    | idle =>
+      exact hbegin false .idle hph rfl rfl nofun nofun nofun
+        (fun hl => by have := hr.landedPhase l hl; rw [hph] at this; simp at this)
+        (by simpa [hph] using hst)
+    | leasedForStream =>
+      simp only [hph] at hst; split at hst <;> try cases hst
+      rename_i hland_f
+      exact hbegin true .leasedForStream hph rfl rfl nofun nofun nofun (by simp [hland_f]) hst
+    | _ => simp [hph] at hst
+
+private theorem step_recvAcquireWait {s s' : BoundedPipeline} {l : Nat} {t : Bool}
+    (hp : Pipeline.Inv s.pipe) (hr : RecvSideInv s)
+    (hst : step s (.recvAcquireWait l t) = some s') : RecvSideInv s' := by
+  have hacc := hp.recv.accounted; unfold Recv.Accounted at hacc
+  simp only [step, recvAcquireWait] at hst
+  cases hph : s.recvPhaseL[l]? with
+  | none => simp [hph] at hst
+  | some ph =>
+    cases ph with
+    | waiting hadLease =>
+      simp only [hph] at hst
+      let restoreP : RecvLayerPhase := if hadLease then .leasedForStream else .idle
+      have hlt_l := lt_length_of_getElem?_eq hph
+      have hcnt_dec := countPred_set_false (p := isAcquiringPhase) hph (newV := restoreP)
+        rfl (by cases hadLease <;> rfl)
+      have hd_f := not_done_of_inFlight_pos hp.recv.life (by have := hr.pushesEq; omega)
+      have hNotLand : s.pipe.landedL[l]? ≠ some true := fun hl => by
+        have := hr.landedPhase l hl; rw [hph] at this; simp at this
+      have hrestore : ∀ {p : Pipeline},
+          p.numLayers = s.pipe.numLayers → p.recv.pushes = s.pipe.recv.pushes - 1 →
+          p.recv.retired = s.pipe.recv.retired →
+          p.recv.pending = s.pipe.recv.pending → p.recv.issued = s.pipe.recv.issued →
+          p.landedL = s.pipe.landedL → p.h2dPendingL = s.pipe.h2dPendingL →
+          p.h2dIssuedL = s.pipe.h2dIssuedL → p.h2dReadyL = s.pipe.h2dReadyL →
+          RecvSideInv { syncPipe s p with recvPhaseL := s.recvPhaseL.set l restoreP } := by
+        intro p hN hPsh hRet hPendC hIssC hL hP hI hR
+        exact acquirePhase_preserves_recv hr hph rfl nofun nofun nofun
+          (by cases hadLease <;> decide) (by cases hadLease <;> decide) (by cases hadLease <;> decide)
+          hNotLand
+          (hr.pool.sync rfl rfl (fun _ => hd_f) fun _ u => by
+            by_cases hu : u = l
+            · subst hu
+              cases hadLease <;> simp [recvOwnsSlot, restoreP, List.getElem?_set_self hlt_l, hph, ownsRecvSlot]
+            · simp [recvOwnsSlot, List.getElem?_set_ne (Ne.symm hu)])
+          (fun _ => hd_f)
+          (fun hnd u _ => StagingLayerManager.sync_lookup_of_not_done _ hnd u)
+          (by dsimp only [syncPipe]; rw [hPsh, hr.pushesEq]; omega)
+          (fun hz => by dsimp only [syncPipe] at hz ⊢; rw [hPendC, hIssC]; exact hr.zeroSlots (by simpa using hz))
+          hP hI hR hRet hL hN
+      split at hst
+      · cases hst
+      · rename_i slot mgr' hacq; simp only [Option.some.injEq] at hst; subst hst
+        obtain ⟨_, hdr_f, _⟩ := s.recvMgr.acquire_leased_cases hacq
+        obtain ⟨_, hslt_m, hnum', _, hlk_ne⟩ := s.recvMgr.acquire_leased_lookup hr.mgrInv hacq
+        exact acquirePhase_preserves_recv hr hph rfl nofun nofun nofun nofun nofun nofun hNotLand
+          (hr.pool.acquire hacq hdr_f hd_f hd_f
+            (by simp [recvOwnsSlot, List.getElem?_set_self hlt_l, ownsRecvSlot])
+            fun u hu => by simp [recvOwnsSlot, List.getElem?_set_ne (Ne.symm hu)])
+          (fun _ => hd_f) (fun _ => hlk_ne)
+          (by dsimp only; rw [countPred_set_same (p := isAcquiringPhase) hph (newV := .leasedInAcquire) rfl]; exact hr.pushesEq)
+          (fun hz => by dsimp only at hz; omega)
+      · simp only [Pipeline.step, Pipeline.recvStep, Recv.step, Recv.pushEnd, Option.map_eq_some_iff] at hst
+        rcases hst with ⟨_, ⟨_, hrcv, rfl⟩, rfl⟩; split at hrcv <;> cases hrcv
+        exact hrestore rfl rfl rfl rfl rfl rfl rfl rfl rfl
+      all_goals
+        rcases Option.map_eq_some_iff.mp hst with ⟨_, hb, rfl⟩
+        rcases Option.bind_eq_some_iff.mp hb with ⟨_, hp₁, hp₂⟩
+        simp only [Pipeline.step, Pipeline.recvStep, Recv.step, Recv.cancel,
+                   Recv.pushEnd, Option.map_eq_some_iff, Option.some.injEq] at hp₁ hp₂
+        rcases hp₁ with ⟨_, rfl, rfl⟩; rcases hp₂ with ⟨_, hrcv₂, rfl⟩
+        split at hrcv₂ <;> cases hrcv₂
+        exact hrestore rfl rfl rfl rfl rfl rfl rfl rfl rfl
+    | _ => simp [hph] at hst
+
+private theorem step_recvAcquireFinish {s s' : BoundedPipeline} {l : Nat}
+    (hp : Pipeline.Inv s.pipe) (hr : RecvSideInv s)
+    (hst : step s (.recvAcquireFinish l) = some s') : RecvSideInv s' := by
+  have hacc := hp.recv.accounted; unfold Recv.Accounted at hacc
+  simp only [step, recvAcquireFinish] at hst; split at hst <;> try cases hst
+  rename_i hph
+  have hlt_l := lt_length_of_getElem?_eq hph
+  have hcnt_ab := countPred_set_false (p := isAcquiringPhase) hph (newV := .aborted) rfl rfl
+  have hd_f := not_done_of_inFlight_pos hp.recv.life (by have := hr.pushesEq; omega)
+  have hNotLand : s.pipe.landedL[l]? ≠ some true := fun hl => by
+    have := hr.landedPhase l hl; rw [hph] at this; simp at this
+  simp only [Pipeline.step, Pipeline.recvStep, Recv.step, Recv.pushEnd, Option.map_eq_some_iff] at hst
+  rcases hst with ⟨_, ⟨_, hrcv, rfl⟩, hpost⟩; split at hrcv <;> cases hrcv
+  split at hpost
+  · subst hpost
+    have hnp : s.pipe.h2dPendingL[l]? ≠ some true := fun ht => by
+      have := (hr.pendingPhase l).mp ht; rw [hph] at this; cases this
+    have hni : s.pipe.h2dIssuedL[l]? ≠ some true := fun ht => by
+      rcases (hr.issuedPhase l).mp ht with h1 | h2 <;> (rw [hph] at *; cases ‹_›)
+    exact releasePhase_preserves_recv hr hph hd_f rfl rfl
+      (by dsimp only; rw [hr.pushesEq]; omega)
+      (by dsimp only; rw [countPred_set_same (p := isRetiredPhase) hph (newV := .aborted) rfl]; exact hr.cntRetired)
+      hr.zeroSlots nofun (by simp [hnp]) (by simp [hni])
+  · rename_i hndd; subst hpost
+    have hdr_f : s.pipe.recv.life.draining = false := by cases h : s.pipe.recv.life.draining <;> simp_all
+    have hnd' : s.pipe.recv.life.endOpLocked.done = false := by
+      unfold Lifecycle.endOpLocked Lifecycle.settleLocked; split <;> simp [hdr_f, hd_f]
+    have hndr' : s.pipe.recv.life.endOpLocked.draining = false := by
+      unfold Lifecycle.endOpLocked Lifecycle.settleLocked; split <;> simp [hdr_f]
+    have hcnt_dec := countPred_set_false (p := isAcquiringPhase) hph (newV := .leasedForStream) rfl rfl
+    exact acquirePhase_preserves_recv hr hph rfl nofun nofun nofun nofun nofun nofun hNotLand
+      (hr.pool.activeOp hndr' hnd' hd_f fun u => by
+        by_cases hu : u = l
+        · subst hu; simp [recvOwnsSlot, List.getElem?_set_self hlt_l, hph, ownsRecvSlot]
+        · simp [recvOwnsSlot, List.getElem?_set_ne (Ne.symm hu)])
+      (fun _ => hd_f) (fun _ _ _ => rfl) (by dsimp only; rw [hr.pushesEq]; omega) hr.zeroSlots
+
+private theorem step_recv_h2dDone {s s' : BoundedPipeline} {l : Nat} {ok : Bool}
+    (hp : Pipeline.Inv s.pipe) (hr : RecvSideInv s)
+    (hst : step s (.h2dDone l ok) = some s') : RecvSideInv s' := by
+  simp only [step, h2dDone] at hst; split at hst <;> try cases hst
+  rename_i hg; rcases hg with ⟨hph, hrd_t⟩
+  obtain ⟨hiss_t, _, hd_f⟩ := recv_running_active hp hr hph
+  have hnp : s.pipe.h2dPendingL[l]? ≠ some true := fun ht => by
+    have := (hr.pendingPhase l).mp ht; rw [hph] at this; cases this
+  simp only [Pipeline.step, Pipeline.recvStep, Recv.step, Recv.h2dDone, Option.map_eq_some_iff] at hst
+  rcases hst with ⟨_, ⟨rcv, hrcv, rfl⟩, rfl⟩; split at hrcv <;> try cases hrcv
+  simp only [hd_f, Bool.false_eq_true, ↓reduceIte] at hrcv
+  obtain ⟨hpush', hret', hpend', hiss'⟩ :
+      rcv.pushes = s.pipe.recv.pushes ∧ rcv.retired = s.pipe.recv.retired + 1 ∧
+      rcv.pending = s.pipe.recv.pending ∧ rcv.issued = s.pipe.recv.issued := by
+    split at hrcv <;> simp only [Option.some.injEq] at hrcv <;> subst hrcv <;> exact ⟨rfl, rfl, rfl, rfl⟩
+  exact releasePhase_preserves_recv hr hph hd_f rfl rfl
+    (by dsimp only; rw [hpush', countPred_set_same (p := isAcquiringPhase) hph (newV := .h2dRetired) rfl]; exact hr.pushesEq)
+    (by dsimp only; rw [countPred_set_true (p := isRetiredPhase) hph (newV := .h2dRetired) rfl rfl, hr.cntRetired, hret'])
+    (fun hz => by dsimp only; rw [hpend', hiss']; exact hr.zeroSlots hz)
+    (fun _ => hrd_t) (by simp [hnp]) (by simp [hiss_t])
+
+private theorem step_recv_land {s s' : BoundedPipeline} {l : Nat}
+    (hp : Pipeline.Inv s.pipe) (hr : RecvSideInv s)
+    (hwire : ∀ (k : Nat) (c : Cell), s.wireB[k]? = some c → c = .blank ∨ c = .kv k)
+    (hst : pipeStep s (.land l) = some s') : RecvSideInv s' := by
+  have hacc := hp.recv.accounted; unfold Recv.Accounted at hacc
+  simp only [pipeStep, land] at hst; split at hst <;> try cases hst
+  rename_i hg; rcases hg with ⟨_, hph, hland_f⟩
+  cases hw : s.wireB[l]? with
+  | none => simp [hw] at hst
+  | some c =>
+    simp only [hw] at hst; split at hst <;> try cases hst
+    rename_i hc_nb
+    rcases Option.map_eq_some_iff.mp hst with ⟨p, hp0, hpost⟩
+    have hc_kv : c = .kv l := (hwire l c hw).resolve_left hc_nb; subst hc_kv
+    have hd_f := not_done_of_inFlight_pos hp.recv.life (by have := hr.pushesEq; omega)
+    obtain ⟨slot, hlk, hslt⟩ := recv_leasedForStream_slot hp hr hd_f hph
+    simp only [Pipeline.step, Pipeline.land] at hp0; split at hp0 <;> try cases hp0
+    cases hw_p : s.pipe.wire[l]? with
+    | none => simp [hw_p] at hp0
+    | some cp =>
+      simp only [hw_p] at hp0; split at hp0 <;> cases hp0
+      rw [withSlot_eq hlk hslt] at hpost; subst hpost
+      refine ⟨hr.pool.setSlot _ (fun _ _ => Iff.rfl), hr.lenPhase,
+        hr.pushesEq, hr.cntRetired, hr.zeroSlots,
+        hr.retiredReady, hr.pendingPhase, hr.issuedPhase, ?_, ?_⟩
+      · intro u hl'
+        rcases mem_of_set_true hl' with rfl | hold
+        · exact Or.inl hph
+        · exact hr.landedPhase u hold
+      · intro _ u hl' hp_u
+        rcases mem_of_set_true hl' with rfl | hold
+        · exact ⟨slot, hlk, List.getElem?_set_self hslt⟩
+        · have hne_u : u ≠ l := fun heq => by subst heq; rw [hland_f] at hold; cases hold
+          obtain ⟨slot', hlk', hkv⟩ := hr.slotsGood hd_f u hold hp_u
+          exact ⟨slot', hlk', by simpa [List.getElem?_set_ne (Ne.symm fun heq : slot' = slot =>
+            hne_u (StagingLayerManager.lookup_injective hr.mgrInv hlk' (heq ▸ hlk)))] using hkv⟩
+
+private theorem step_recv_h2dBegin {s s' : BoundedPipeline} {l : Nat}
+    (hp : Pipeline.Inv s.pipe) (hr : RecvSideInv s)
+    (hst : pipeStep s (.h2dBegin l) = some s') : RecvSideInv s' := by
+  have hacc := hp.recv.accounted; unfold Recv.Accounted at hacc
+  simp only [pipeStep, h2dBegin] at hst; split at hst <;> try cases hst
+  rename_i hg; rcases hg with ⟨_, hland_t, hclm_f, hph⟩
+  have hd_f := not_done_of_inFlight_pos hp.recv.life (by have := hr.pushesEq; omega)
+  obtain ⟨slot, hlk, hslt⟩ := recv_leasedForStream_slot hp hr hd_f hph
+  rw [withSlotOpt_eq hlk hslt] at hst
+  have hpos_slots : 0 < s.recvMgr.numSlots := by rw [hr.lenSlots] at hslt; omega
+  have hlt_l : l < s.recvPhaseL.length := lt_length_of_getElem?_eq hph
+  have hnp : s.pipe.h2dPendingL[l]? ≠ some true := fun ht => by
+    have := (hr.pendingPhase l).mp ht; rw [hph] at this; cases this
+  have hni : s.pipe.h2dIssuedL[l]? ≠ some true := fun ht => by
+    rcases (hr.issuedPhase l).mp ht with h1 | h2 <;> (rw [hph] at *; cases ‹_›)
+  split at hst
+  · simp only [Option.some.injEq] at hst; subst hst
+    exact releasePhase_preserves_recv hr hph hd_f rfl rfl
+      (by dsimp only; rw [countPred_set_same (p := isAcquiringPhase) hph (newV := .aborted) rfl]; exact hr.pushesEq)
+      (by dsimp only; rw [countPred_set_same (p := isRetiredPhase) hph (newV := .aborted) rfl]; exact hr.cntRetired)
+      hr.zeroSlots nofun (by simp [hnp]) (by simp [hni])
+  · rename_i hndd
+    have hdr_f : s.pipe.recv.life.draining = false := by cases h : s.pipe.recv.life.draining <;> simp_all
+    simp only [Pipeline.step, Pipeline.h2dBegin, hland_t, hclm_f, and_self,
+               ↓reduceIte, Recv.step, Recv.h2dBegin, Option.map_eq_some_iff] at hst
+    rcases hst with ⟨_, ⟨_, hrcv, rfl⟩, rfl⟩; split at hrcv <;> try cases hrcv
+    rcases Option.map_eq_some_iff.mp hrcv with ⟨_, hlf, rfl⟩
+    obtain ⟨_, _, rfl⟩ := beginOp_eq hlf
+    have hlt_pend : l < s.pipe.h2dPendingL.length := by rw [hp.len_h2dPendingL, ← hr.lenPhase]; exact hlt_l
+    exact setPhase_preserves_recv hr hlt_l rfl
+      (hr.pool.activeOp hdr_f hd_f hd_f fun u => by
+        by_cases hu : u = l
+        · subst hu; simp [recvOwnsSlot, List.getElem?_set_self hlt_l, hph, ownsRecvSlot]
+        · simp [recvOwnsSlot, List.getElem?_set_ne (Ne.symm hu)])
+      (fun _ => hd_f) (fun _ _ _ => rfl)
+      (by dsimp only; rw [countPred_set_same (p := isAcquiringPhase) hph (newV := .h2dPending) rfl]; exact hr.pushesEq)
+      (by dsimp only; rw [countPred_set_same (p := isRetiredPhase) hph (newV := .h2dPending) rfl]; exact hr.cntRetired)
+      (fun hz => by dsimp only at hz; omega)
+      nofun (by rw [List.getElem?_set_self hlt_pend]; simp) (by simp [hni]) (fun _ => by simp)
+      (fun _ hl_t _ => hr.slotsGood hd_f l hl_t (Or.inl hph))
+      (fun u hu => List.getElem?_set_ne (Ne.symm hu))
+
+private theorem step_recv_h2dIssue {s s' : BoundedPipeline} {l : Nat} {ok : Bool}
+    (hp : Pipeline.Inv s.pipe) (hr : RecvSideInv s)
+    (hst : pipeStep s (.h2dIssue l ok) = some s') : RecvSideInv s' := by
+  have hacc := hp.recv.accounted; unfold Recv.Accounted at hacc
+  simp only [pipeStep, h2dIssue] at hst; split at hst <;> try cases hst
+  rename_i hph
+  have hpend_t : s.pipe.h2dPendingL[l]? = some true := (hr.pendingPhase l).mpr hph
+  have hlt_l : l < s.recvPhaseL.length := lt_length_of_getElem?_eq hph
+  have hlt_pend : l < s.pipe.h2dPendingL.length := lt_length_of_getElem?_eq hpend_t
+  have hlt_iss : l < s.pipe.h2dIssuedL.length := by rw [hp.len_h2dIssuedL, ← hr.lenPhase]; exact hlt_l
+  have hiss_f : s.pipe.h2dIssuedL[l]? = some false := by
+    have heq := List.getElem?_eq_getElem hlt_iss
+    cases hb : s.pipe.h2dIssuedL[l]
+    · rw [heq, hb]
+    · rw [hb] at heq; have := (hp.issued_claimed l heq).2; rw [hpend_t] at this; cases this
+  have hpend_pos : 0 < s.pipe.recv.pending := by
+    have hc := countTrue_set_false hpend_t; rw [hp.cnt_h2dPending] at hc; omega
+  have hnoZero : ∀ {P : Prop}, s.recvMgr.numSlots = 0 → P := fun hz => by
+    have := (hr.zeroSlots hz).1; omega
+  have hd_f := not_done_of_inFlight_pos hp.recv.life (by omega)
+  simp only [Pipeline.step, Pipeline.h2dIssue, hpend_t, ↓reduceIte,
+             Recv.step, Recv.h2dIssue, Option.map_eq_some_iff] at hst
+  rcases hst with ⟨_, ⟨rcv, hrcv, rfl⟩, hpost⟩
+  simp only [show s.pipe.recv.pending ≠ 0 by omega, ↓reduceIte] at hrcv
+  cases hbr : (s.pipe.recv.life.done || s.pipe.recv.life.draining || !ok) with
+  | true =>
+    simp only [hbr, ↓reduceIte] at hpost; subst hpost
+    obtain ⟨hpush', hret'⟩ : rcv.pushes = s.pipe.recv.pushes ∧ rcv.retired = s.pipe.recv.retired := by
+      split at hrcv
+      · simp only [Option.some.injEq] at hrcv; subst hrcv; exact ⟨rfl, rfl⟩
+      · have hok_f : ok = false := by
+          cases hd : s.pipe.recv.life.done <;> cases hdr : s.pipe.recv.life.draining <;>
+            cases hok : ok <;> simp_all
+        simp only [hok_f, Bool.false_eq_true, ↓reduceIte, Option.some.injEq] at hrcv
+        subst hrcv; exact ⟨rfl, rfl⟩
+    exact releasePhase_preserves_recv hr hph hd_f rfl rfl
+      (by dsimp only; rw [hpush', countPred_set_same (p := isAcquiringPhase) hph (newV := .aborted) rfl]; exact hr.pushesEq)
+      (by dsimp only; rw [countPred_set_same (p := isRetiredPhase) hph (newV := .aborted) rfl, hret']; exact hr.cntRetired)
+      (fun hz => hnoZero hz)
+      nofun (by rw [List.getElem?_set_self hlt_pend]; simp) (by simp [hiss_f])
+      (fun _ => by simp) (fun u hu => List.getElem?_set_ne (Ne.symm hu))
+  | false =>
+    have hdr_f : s.pipe.recv.life.draining = false := by cases h : s.pipe.recv.life.draining <;> simp_all
+    have hok_t : ok = true := by cases h : ok <;> simp_all
+    simp only [hbr, Bool.false_eq_true, ↓reduceIte] at hpost; subst hpost
+    simp [hd_f, hdr_f, hok_t] at hrcv; subst hrcv
+    exact setPhase_preserves_recv hr hlt_l rfl
+      (hr.pool.activeOp hdr_f hd_f hd_f fun u => by
+        by_cases hu : u = l
+        · subst hu; simp [recvOwnsSlot, List.getElem?_set_self hlt_l, hph, ownsRecvSlot]
+        · simp [recvOwnsSlot, List.getElem?_set_ne (Ne.symm hu)])
+      (fun _ => hd_f) (fun _ _ _ => rfl)
+      (by dsimp only; rw [countPred_set_same (p := isAcquiringPhase) hph (newV := .h2dRunning) rfl]; exact hr.pushesEq)
+      (by dsimp only; rw [countPred_set_same (p := isRetiredPhase) hph (newV := .h2dRunning) rfl]; exact hr.cntRetired)
+      (fun hz => hnoZero hz)
+      nofun (by rw [List.getElem?_set_self hlt_pend]; simp)
+      (by rw [List.getElem?_set_self hlt_iss]; simp) (fun _ => by simp)
+      (fun _ hl_t _ => hr.slotsGood hd_f l hl_t (Or.inr (Or.inl hph)))
+      (fun u hu => List.getElem?_set_ne (Ne.symm hu))
+      (fun u hu => List.getElem?_set_ne (Ne.symm hu))
+
+private theorem step_recv_h2dReady {s s' : BoundedPipeline} {l : Nat}
+    (hp : Pipeline.Inv s.pipe) (hr : RecvSideInv s)
+    (hst : pipeStep s (.h2dReady l) = some s') : RecvSideInv s' := by
+  simp only [pipeStep, h2dReady] at hst; split at hst <;> try cases hst
+  rename_i hg; rcases hg with ⟨hph, hrd_f⟩
+  obtain ⟨_, slot, hlk, hslt, _⟩ := recv_h2dReady_slot hp hr hph hrd_f
+  have hiss_t : s.pipe.h2dIssuedL[l]? = some true := (hr.issuedPhase l).mpr (Or.inl hph)
+  simp only [Pipeline.step, Pipeline.h2dReady, hiss_t, hrd_f, and_self,
+             ↓reduceIte, Recv.step, Recv.h2dReady, Option.map_eq_some_iff] at hst
+  rcases hst with ⟨_, ⟨_, hrcv, rfl⟩, hpost⟩; split at hrcv <;> cases hrcv
+  rw [withSlot_eq hlk hslt] at hpost; subst hpost
+  exact ⟨hr.pool, hr.lenPhase, hr.pushesEq, hr.cntRetired, hr.zeroSlots,
+    fun u hu => set_true_of_mem hrd_f (hr.retiredReady u hu),
+    hr.pendingPhase, hr.issuedPhase, hr.landedPhase, hr.slotsGood⟩
+
 /-- Every `BoundedPipeline` step preserves `RecvSideInv`. -/
 theorem step_recvSideInv {s s' : BoundedPipeline} {e : Ev}
     (hp : Pipeline.Inv s.pipe) (hr : RecvSideInv s)
     (hwire : ∀ (k : Nat) (c : Cell), s.wireB[k]? = some c → c = .blank ∨ c = .kv k)
     (hst : step s e = some s') : RecvSideInv s' := by
-  have hacc := hp.recv.accounted; unfold Recv.Accounted at hacc
   cases e with
-  | recvAcquireBegin l =>
-    simp only [step, recvAcquireBegin] at hst
-    have hbegin : ∀ (hadLease : Bool) (oldP : RecvLayerPhase),
-        s.recvPhaseL[l]? = some oldP → isAcquiringPhase oldP = false →
-        ownsRecvSlot (.waiting hadLease) = ownsRecvSlot oldP →
-        oldP ≠ .h2dPending → oldP ≠ .h2dRunning → oldP ≠ .h2dRetired →
-        s.pipe.landedL[l]? ≠ some true →
-        ((Pipeline.step s.pipe (.recv .pushBegin)).map fun p =>
-          { s with pipe := p, recvPhaseL := s.recvPhaseL.set l (.waiting hadLease) }) = some s' →
-        RecvSideInv s' := by
-      intro hadLease oldP hph hold hown hnp hnr hnret hNotLand hmap
-      simp only [Pipeline.step, Pipeline.recvStep, Recv.step, Recv.pushBegin, Option.map_eq_some_iff] at hmap
-      rcases hmap with ⟨_, ⟨_, ⟨_, hlf, rfl⟩, rfl⟩, rfl⟩
-      obtain ⟨hd_f, hdr_f, rfl⟩ := beginOp_eq hlf
-      have hcnt := countPred_set_true (p := isAcquiringPhase) hph (newV := .waiting hadLease) hold rfl
-      have hlt_l := lt_length_of_getElem?_eq hph
-      exact acquirePhase_preserves_recv hr hph rfl hnp hnr hnret nofun nofun nofun hNotLand
-        (hr.pool.activeOp hdr_f hd_f hd_f fun u => by
-          by_cases hu : u = l
-          · subst hu; simp [recvOwnsSlot, List.getElem?_set_self hlt_l, hph, hown]
-          · simp [recvOwnsSlot, List.getElem?_set_ne (Ne.symm hu)])
-        (fun _ => hd_f) (fun _ _ _ => rfl) (by simp [hr.pushesEq, hcnt]; omega) hr.zeroSlots
-    cases hph : s.recvPhaseL[l]? with
-    | none => simp [hph] at hst
-    | some ph =>
-      cases ph with
-      | idle =>
-        exact hbegin false .idle hph rfl rfl nofun nofun nofun
-          (fun hl => by have := hr.landedPhase l hl; rw [hph] at this; simp at this)
-          (by simpa [hph] using hst)
-      | leasedForStream =>
-        simp only [hph] at hst; split at hst <;> try cases hst
-        rename_i hland_f
-        exact hbegin true .leasedForStream hph rfl rfl nofun nofun nofun (by simp [hland_f]) hst
-      | _ => simp [hph] at hst
-  | recvAcquireWait l t =>
-    simp only [step, recvAcquireWait] at hst
-    cases hph : s.recvPhaseL[l]? with
-    | none => simp [hph] at hst
-    | some ph =>
-      cases ph with
-      | waiting hadLease =>
-        simp only [hph] at hst
-        let restoreP : RecvLayerPhase := if hadLease then .leasedForStream else .idle
-        have hlt_l := lt_length_of_getElem?_eq hph
-        have hcnt_dec := countPred_set_false (p := isAcquiringPhase) hph (newV := restoreP)
-          rfl (by cases hadLease <;> rfl)
-        have hd_f := not_done_of_inFlight_pos hp.recv.life (by have := hr.pushesEq; omega)
-        have hNotLand : s.pipe.landedL[l]? ≠ some true := fun hl => by
-          have := hr.landedPhase l hl; rw [hph] at this; simp at this
-        have hrestore : ∀ {p : Pipeline},
-            p.numLayers = s.pipe.numLayers → p.recv.pushes = s.pipe.recv.pushes - 1 →
-            p.recv.retired = s.pipe.recv.retired →
-            p.recv.pending = s.pipe.recv.pending → p.recv.issued = s.pipe.recv.issued →
-            p.landedL = s.pipe.landedL → p.h2dPendingL = s.pipe.h2dPendingL →
-            p.h2dIssuedL = s.pipe.h2dIssuedL → p.h2dReadyL = s.pipe.h2dReadyL →
-            RecvSideInv { syncPipe s p with recvPhaseL := s.recvPhaseL.set l restoreP } := by
-          intro p hN hPsh hRet hPendC hIssC hL hP hI hR
-          exact acquirePhase_preserves_recv hr hph rfl nofun nofun nofun
-            (by cases hadLease <;> decide) (by cases hadLease <;> decide) (by cases hadLease <;> decide)
-            hNotLand
-            (hr.pool.sync rfl rfl (fun _ => hd_f) fun _ u => by
-              by_cases hu : u = l
-              · subst hu
-                cases hadLease <;> simp [recvOwnsSlot, restoreP, List.getElem?_set_self hlt_l, hph, ownsRecvSlot]
-              · simp [recvOwnsSlot, List.getElem?_set_ne (Ne.symm hu)])
-            (fun _ => hd_f)
-            (fun hnd u _ => StagingLayerManager.sync_lookup_of_not_done _ hnd u)
-            (by dsimp only [syncPipe]; rw [hPsh, hr.pushesEq]; omega)
-            (fun hz => by dsimp only [syncPipe] at hz ⊢; rw [hPendC, hIssC]; exact hr.zeroSlots (by simpa using hz))
-            hP hI hR hRet hL hN
-        split at hst
-        · cases hst
-        · rename_i slot mgr' hacq; simp only [Option.some.injEq] at hst; subst hst
-          obtain ⟨_, hdr_f, _⟩ := s.recvMgr.acquire_leased_cases hacq
-          obtain ⟨_, hslt_m, hnum', _, hlk_ne⟩ := s.recvMgr.acquire_leased_lookup hr.mgrInv hacq
-          exact acquirePhase_preserves_recv hr hph rfl nofun nofun nofun nofun nofun nofun hNotLand
-            (hr.pool.acquire hacq hdr_f hd_f hd_f
-              (by simp [recvOwnsSlot, List.getElem?_set_self hlt_l, ownsRecvSlot])
-              fun u hu => by simp [recvOwnsSlot, List.getElem?_set_ne (Ne.symm hu)])
-            (fun _ => hd_f) (fun _ => hlk_ne)
-            (by dsimp only; rw [countPred_set_same (p := isAcquiringPhase) hph (newV := .leasedInAcquire) rfl]; exact hr.pushesEq)
-            (fun hz => by dsimp only at hz; omega)
-        · simp only [Pipeline.step, Pipeline.recvStep, Recv.step, Recv.pushEnd, Option.map_eq_some_iff] at hst
-          rcases hst with ⟨_, ⟨_, hrcv, rfl⟩, rfl⟩; split at hrcv <;> cases hrcv
-          exact hrestore rfl rfl rfl rfl rfl rfl rfl rfl rfl
-        all_goals
-          rcases Option.map_eq_some_iff.mp hst with ⟨_, hb, rfl⟩
-          rcases Option.bind_eq_some_iff.mp hb with ⟨_, hp₁, hp₂⟩
-          simp only [Pipeline.step, Pipeline.recvStep, Recv.step, Recv.cancel,
-                     Recv.pushEnd, Option.map_eq_some_iff, Option.some.injEq] at hp₁ hp₂
-          rcases hp₁ with ⟨_, rfl, rfl⟩; rcases hp₂ with ⟨_, hrcv₂, rfl⟩
-          split at hrcv₂ <;> cases hrcv₂
-          exact hrestore rfl rfl rfl rfl rfl rfl rfl rfl rfl
-      | _ => simp [hph] at hst
-  | recvAcquireFinish l =>
-    simp only [step, recvAcquireFinish] at hst; split at hst <;> try cases hst
-    rename_i hph
-    have hlt_l := lt_length_of_getElem?_eq hph
-    have hcnt_ab := countPred_set_false (p := isAcquiringPhase) hph (newV := .aborted) rfl rfl
-    have hd_f := not_done_of_inFlight_pos hp.recv.life (by have := hr.pushesEq; omega)
-    have hNotLand : s.pipe.landedL[l]? ≠ some true := fun hl => by
-      have := hr.landedPhase l hl; rw [hph] at this; simp at this
-    simp only [Pipeline.step, Pipeline.recvStep, Recv.step, Recv.pushEnd, Option.map_eq_some_iff] at hst
-    rcases hst with ⟨_, ⟨_, hrcv, rfl⟩, hpost⟩; split at hrcv <;> cases hrcv
-    split at hpost
-    · subst hpost
-      have hnp : s.pipe.h2dPendingL[l]? ≠ some true := fun ht => by
-        have := (hr.pendingPhase l).mp ht; rw [hph] at this; cases this
-      have hni : s.pipe.h2dIssuedL[l]? ≠ some true := fun ht => by
-        rcases (hr.issuedPhase l).mp ht with h1 | h2 <;> (rw [hph] at *; cases ‹_›)
-      exact releasePhase_preserves_recv hr hph hd_f rfl rfl
-        (by dsimp only; rw [hr.pushesEq]; omega)
-        (by dsimp only; rw [countPred_set_same (p := isRetiredPhase) hph (newV := .aborted) rfl]; exact hr.cntRetired)
-        hr.zeroSlots nofun (by simp [hnp]) (by simp [hni])
-    · rename_i hndd; subst hpost
-      have hdr_f : s.pipe.recv.life.draining = false := by cases h : s.pipe.recv.life.draining <;> simp_all
-      have hnd' : s.pipe.recv.life.endOpLocked.done = false := by
-        unfold Lifecycle.endOpLocked Lifecycle.settleLocked; split <;> simp [hdr_f, hd_f]
-      have hndr' : s.pipe.recv.life.endOpLocked.draining = false := by
-        unfold Lifecycle.endOpLocked Lifecycle.settleLocked; split <;> simp [hdr_f]
-      have hcnt_dec := countPred_set_false (p := isAcquiringPhase) hph (newV := .leasedForStream) rfl rfl
-      exact acquirePhase_preserves_recv hr hph rfl nofun nofun nofun nofun nofun nofun hNotLand
-        (hr.pool.activeOp hndr' hnd' hd_f fun u => by
-          by_cases hu : u = l
-          · subst hu; simp [recvOwnsSlot, List.getElem?_set_self hlt_l, hph, ownsRecvSlot]
-          · simp [recvOwnsSlot, List.getElem?_set_ne (Ne.symm hu)])
-        (fun _ => hd_f) (fun _ _ _ => rfl) (by dsimp only; rw [hr.pushesEq]; omega) hr.zeroSlots
-  | h2dDone l ok =>
-    simp only [step, h2dDone] at hst; split at hst <;> try cases hst
-    rename_i hg; rcases hg with ⟨hph, hrd_t⟩
-    obtain ⟨hiss_t, _, hd_f⟩ := recv_running_active hp hr hph
-    have hnp : s.pipe.h2dPendingL[l]? ≠ some true := fun ht => by
-      have := (hr.pendingPhase l).mp ht; rw [hph] at this; cases this
-    simp only [Pipeline.step, Pipeline.recvStep, Recv.step, Recv.h2dDone, Option.map_eq_some_iff] at hst
-    rcases hst with ⟨_, ⟨rcv, hrcv, rfl⟩, rfl⟩; split at hrcv <;> try cases hrcv
-    simp only [hd_f, Bool.false_eq_true, ↓reduceIte] at hrcv
-    obtain ⟨hpush', hret', hpend', hiss'⟩ :
-        rcv.pushes = s.pipe.recv.pushes ∧ rcv.retired = s.pipe.recv.retired + 1 ∧
-        rcv.pending = s.pipe.recv.pending ∧ rcv.issued = s.pipe.recv.issued := by
-      split at hrcv <;> simp only [Option.some.injEq] at hrcv <;> subst hrcv <;> exact ⟨rfl, rfl, rfl, rfl⟩
-    exact releasePhase_preserves_recv hr hph hd_f rfl rfl
-      (by dsimp only; rw [hpush', countPred_set_same (p := isAcquiringPhase) hph (newV := .h2dRetired) rfl]; exact hr.pushesEq)
-      (by dsimp only; rw [countPred_set_true (p := isRetiredPhase) hph (newV := .h2dRetired) rfl rfl, hr.cntRetired, hret'])
-      (fun hz => by dsimp only; rw [hpend', hiss']; exact hr.zeroSlots hz)
-      (fun _ => hrd_t) (by simp [hnp]) (by simp [hiss_t])
+  | recvAcquireBegin l => exact step_recvAcquireBegin hr hst
+  | recvAcquireWait l t => exact step_recvAcquireWait hp hr hst
+  | recvAcquireFinish l => exact step_recvAcquireFinish hp hr hst
+  | h2dDone l ok => exact step_recv_h2dDone hp hr hst
   | pipe pe =>
     simp only [step] at hst
     cases pe with
@@ -479,145 +652,10 @@ theorem step_recvSideInv {s s' : BoundedPipeline} {e : Ev}
         simp only [pipeStep, Option.map_eq_some_iff] at hst
         rcases hst with ⟨p, hp0, rfl⟩
         exact passive_recv_preserves hr hp0 nofun nofun nofun
-    | land l =>
-      simp only [pipeStep, land] at hst; split at hst <;> try cases hst
-      rename_i hg; rcases hg with ⟨_, hph, hland_f⟩
-      cases hw : s.wireB[l]? with
-      | none => simp [hw] at hst
-      | some c =>
-        simp only [hw] at hst; split at hst <;> try cases hst
-        rename_i hc_nb
-        rcases Option.map_eq_some_iff.mp hst with ⟨p, hp0, hpost⟩
-        have hc_kv : c = .kv l := (hwire l c hw).resolve_left hc_nb; subst hc_kv
-        have hd_f := not_done_of_inFlight_pos hp.recv.life (by have := hr.pushesEq; omega)
-        obtain ⟨slot, hlk, hslt⟩ := recv_leasedForStream_slot hp hr hd_f hph
-        simp only [Pipeline.step, Pipeline.land] at hp0; split at hp0 <;> try cases hp0
-        cases hw_p : s.pipe.wire[l]? with
-        | none => simp [hw_p] at hp0
-        | some cp =>
-          simp only [hw_p] at hp0; split at hp0 <;> cases hp0
-          rw [withSlot_eq hlk hslt] at hpost; subst hpost
-          refine ⟨hr.pool.setSlot _ (fun _ _ => Iff.rfl), hr.lenPhase,
-            hr.pushesEq, hr.cntRetired, hr.zeroSlots,
-            hr.retiredReady, hr.pendingPhase, hr.issuedPhase, ?_, ?_⟩
-          · intro u hl'
-            rcases mem_of_set_true hl' with rfl | hold
-            · exact Or.inl hph
-            · exact hr.landedPhase u hold
-          · intro _ u hl' hp_u
-            rcases mem_of_set_true hl' with rfl | hold
-            · exact ⟨slot, hlk, List.getElem?_set_self hslt⟩
-            · have hne_u : u ≠ l := fun heq => by subst heq; rw [hland_f] at hold; cases hold
-              obtain ⟨slot', hlk', hkv⟩ := hr.slotsGood hd_f u hold hp_u
-              exact ⟨slot', hlk', by simpa [List.getElem?_set_ne (Ne.symm fun heq : slot' = slot =>
-                hne_u (StagingLayerManager.lookup_injective hr.mgrInv hlk' (heq ▸ hlk)))] using hkv⟩
-    | h2dBegin l =>
-      simp only [pipeStep, h2dBegin] at hst; split at hst <;> try cases hst
-      rename_i hg; rcases hg with ⟨_, hland_t, hclm_f, hph⟩
-      have hd_f := not_done_of_inFlight_pos hp.recv.life (by have := hr.pushesEq; omega)
-      obtain ⟨slot, hlk, hslt⟩ := recv_leasedForStream_slot hp hr hd_f hph
-      rw [withSlotOpt_eq hlk hslt] at hst
-      have hpos_slots : 0 < s.recvMgr.numSlots := by rw [hr.lenSlots] at hslt; omega
-      have hlt_l : l < s.recvPhaseL.length := lt_length_of_getElem?_eq hph
-      have hnp : s.pipe.h2dPendingL[l]? ≠ some true := fun ht => by
-        have := (hr.pendingPhase l).mp ht; rw [hph] at this; cases this
-      have hni : s.pipe.h2dIssuedL[l]? ≠ some true := fun ht => by
-        rcases (hr.issuedPhase l).mp ht with h1 | h2 <;> (rw [hph] at *; cases ‹_›)
-      split at hst
-      · simp only [Option.some.injEq] at hst; subst hst
-        exact releasePhase_preserves_recv hr hph hd_f rfl rfl
-          (by dsimp only; rw [countPred_set_same (p := isAcquiringPhase) hph (newV := .aborted) rfl]; exact hr.pushesEq)
-          (by dsimp only; rw [countPred_set_same (p := isRetiredPhase) hph (newV := .aborted) rfl]; exact hr.cntRetired)
-          hr.zeroSlots nofun (by simp [hnp]) (by simp [hni])
-      · rename_i hndd
-        have hdr_f : s.pipe.recv.life.draining = false := by cases h : s.pipe.recv.life.draining <;> simp_all
-        simp only [Pipeline.step, Pipeline.h2dBegin, hland_t, hclm_f, and_self,
-                   ↓reduceIte, Recv.step, Recv.h2dBegin, Option.map_eq_some_iff] at hst
-        rcases hst with ⟨_, ⟨_, hrcv, rfl⟩, rfl⟩; split at hrcv <;> try cases hrcv
-        rcases Option.map_eq_some_iff.mp hrcv with ⟨_, hlf, rfl⟩
-        obtain ⟨_, _, rfl⟩ := beginOp_eq hlf
-        have hlt_pend : l < s.pipe.h2dPendingL.length := by rw [hp.len_h2dPendingL, ← hr.lenPhase]; exact hlt_l
-        exact setPhase_preserves_recv hr hlt_l rfl
-          (hr.pool.activeOp hdr_f hd_f hd_f fun u => by
-            by_cases hu : u = l
-            · subst hu; simp [recvOwnsSlot, List.getElem?_set_self hlt_l, hph, ownsRecvSlot]
-            · simp [recvOwnsSlot, List.getElem?_set_ne (Ne.symm hu)])
-          (fun _ => hd_f) (fun _ _ _ => rfl)
-          (by dsimp only; rw [countPred_set_same (p := isAcquiringPhase) hph (newV := .h2dPending) rfl]; exact hr.pushesEq)
-          (by dsimp only; rw [countPred_set_same (p := isRetiredPhase) hph (newV := .h2dPending) rfl]; exact hr.cntRetired)
-          (fun hz => by dsimp only at hz; omega)
-          nofun (by rw [List.getElem?_set_self hlt_pend]; simp) (by simp [hni]) (fun _ => by simp)
-          (fun _ hl_t _ => hr.slotsGood hd_f l hl_t (Or.inl hph))
-          (fun u hu => List.getElem?_set_ne (Ne.symm hu))
-    | h2dIssue l ok =>
-      simp only [pipeStep, h2dIssue] at hst; split at hst <;> try cases hst
-      rename_i hph
-      have hpend_t : s.pipe.h2dPendingL[l]? = some true := (hr.pendingPhase l).mpr hph
-      have hlt_l : l < s.recvPhaseL.length := lt_length_of_getElem?_eq hph
-      have hlt_pend : l < s.pipe.h2dPendingL.length := lt_length_of_getElem?_eq hpend_t
-      have hlt_iss : l < s.pipe.h2dIssuedL.length := by rw [hp.len_h2dIssuedL, ← hr.lenPhase]; exact hlt_l
-      have hiss_f : s.pipe.h2dIssuedL[l]? = some false := by
-        have heq := List.getElem?_eq_getElem hlt_iss
-        cases hb : s.pipe.h2dIssuedL[l]
-        · rw [heq, hb]
-        · rw [hb] at heq; have := (hp.issued_claimed l heq).2; rw [hpend_t] at this; cases this
-      have hpend_pos : 0 < s.pipe.recv.pending := by
-        have hc := countTrue_set_false hpend_t; rw [hp.cnt_h2dPending] at hc; omega
-      have hnoZero : ∀ {P : Prop}, s.recvMgr.numSlots = 0 → P := fun hz => by
-        have := (hr.zeroSlots hz).1; omega
-      have hd_f := not_done_of_inFlight_pos hp.recv.life (by omega)
-      simp only [Pipeline.step, Pipeline.h2dIssue, hpend_t, ↓reduceIte,
-                 Recv.step, Recv.h2dIssue, Option.map_eq_some_iff] at hst
-      rcases hst with ⟨_, ⟨rcv, hrcv, rfl⟩, hpost⟩
-      simp only [show s.pipe.recv.pending ≠ 0 by omega, ↓reduceIte] at hrcv
-      cases hbr : (s.pipe.recv.life.done || s.pipe.recv.life.draining || !ok) with
-      | true =>
-        simp only [hbr, ↓reduceIte] at hpost; subst hpost
-        obtain ⟨hpush', hret'⟩ : rcv.pushes = s.pipe.recv.pushes ∧ rcv.retired = s.pipe.recv.retired := by
-          split at hrcv
-          · simp only [Option.some.injEq] at hrcv; subst hrcv; exact ⟨rfl, rfl⟩
-          · have hok_f : ok = false := by
-              cases hd : s.pipe.recv.life.done <;> cases hdr : s.pipe.recv.life.draining <;>
-                cases hok : ok <;> simp_all
-            simp only [hok_f, Bool.false_eq_true, ↓reduceIte, Option.some.injEq] at hrcv
-            subst hrcv; exact ⟨rfl, rfl⟩
-        exact releasePhase_preserves_recv hr hph hd_f rfl rfl
-          (by dsimp only; rw [hpush', countPred_set_same (p := isAcquiringPhase) hph (newV := .aborted) rfl]; exact hr.pushesEq)
-          (by dsimp only; rw [countPred_set_same (p := isRetiredPhase) hph (newV := .aborted) rfl, hret']; exact hr.cntRetired)
-          (fun hz => hnoZero hz)
-          nofun (by rw [List.getElem?_set_self hlt_pend]; simp) (by simp [hiss_f])
-          (fun _ => by simp) (fun u hu => List.getElem?_set_ne (Ne.symm hu))
-      | false =>
-        have hdr_f : s.pipe.recv.life.draining = false := by cases h : s.pipe.recv.life.draining <;> simp_all
-        have hok_t : ok = true := by cases h : ok <;> simp_all
-        simp only [hbr, Bool.false_eq_true, ↓reduceIte] at hpost; subst hpost
-        simp [hd_f, hdr_f, hok_t] at hrcv; subst hrcv
-        exact setPhase_preserves_recv hr hlt_l rfl
-          (hr.pool.activeOp hdr_f hd_f hd_f fun u => by
-            by_cases hu : u = l
-            · subst hu; simp [recvOwnsSlot, List.getElem?_set_self hlt_l, hph, ownsRecvSlot]
-            · simp [recvOwnsSlot, List.getElem?_set_ne (Ne.symm hu)])
-          (fun _ => hd_f) (fun _ _ _ => rfl)
-          (by dsimp only; rw [countPred_set_same (p := isAcquiringPhase) hph (newV := .h2dRunning) rfl]; exact hr.pushesEq)
-          (by dsimp only; rw [countPred_set_same (p := isRetiredPhase) hph (newV := .h2dRunning) rfl]; exact hr.cntRetired)
-          (fun hz => hnoZero hz)
-          nofun (by rw [List.getElem?_set_self hlt_pend]; simp)
-          (by rw [List.getElem?_set_self hlt_iss]; simp) (fun _ => by simp)
-          (fun _ hl_t _ => hr.slotsGood hd_f l hl_t (Or.inr (Or.inl hph)))
-          (fun u hu => List.getElem?_set_ne (Ne.symm hu))
-          (fun u hu => List.getElem?_set_ne (Ne.symm hu))
-    | h2dReady l =>
-      simp only [pipeStep, h2dReady] at hst; split at hst <;> try cases hst
-      rename_i hg; rcases hg with ⟨hph, hrd_f⟩
-      obtain ⟨_, slot, hlk, hslt, _⟩ := recv_h2dReady_slot hp hr hph hrd_f
-      have hiss_t : s.pipe.h2dIssuedL[l]? = some true := (hr.issuedPhase l).mpr (Or.inl hph)
-      simp only [Pipeline.step, Pipeline.h2dReady, hiss_t, hrd_f, and_self,
-                 ↓reduceIte, Recv.step, Recv.h2dReady, Option.map_eq_some_iff] at hst
-      rcases hst with ⟨_, ⟨_, hrcv, rfl⟩, hpost⟩; split at hrcv <;> cases hrcv
-      rw [withSlot_eq hlk hslt] at hpost; subst hpost
-      exact ⟨hr.pool, hr.lenPhase, hr.pushesEq, hr.cntRetired, hr.zeroSlots,
-        fun u hu => set_true_of_mem hrd_f (hr.retiredReady u hu),
-        hr.pendingPhase, hr.issuedPhase, hr.landedPhase, hr.slotsGood⟩
+    | land l => exact step_recv_land hp hr hwire hst
+    | h2dBegin l => exact step_recv_h2dBegin hp hr hst
+    | h2dIssue l ok => exact step_recv_h2dIssue hp hr hst
+    | h2dReady l => exact step_recv_h2dReady hp hr hst
     | reseatDecodeStaging =>
       simp only [pipeStep, Pipeline.step, Pipeline.reseatDecodeStaging, Option.map_eq_some_iff] at hst
       rcases hst with ⟨_, hp0, rfl⟩; split at hp0 <;> cases hp0
