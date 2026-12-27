@@ -5,6 +5,7 @@ import TpuSyncVerify.Common.Coverage
 import TpuSyncVerify.Transfer.Session
 import TpuSyncVerify.Transfer.LayerStaging
 import TpuSyncVerify.Transfer.Caller
+import TpuSyncVerify.Transfer.EndToEnd
 import TpuSyncVerify.Transfer.PrefillDecode.Receive
 import TpuSyncVerify.Transfer.PrefillDecode.ReceivePoll
 import TpuSyncVerify.Transfer.PrefillDecode.Send
@@ -40,6 +41,7 @@ modelled, the directory layout, and how the C++ is cited.
 * `Transfer` — `Session` (settle protocol shared by every transfer session),
   `LayerStaging` (`StagingLayerManager` bounded host-layer buffer pool),
   `Caller` (serving engine above `poll_stats()` shared by both transfer paths),
+  `EndToEnd` (synchronized-product `poll_stats()` glue connecting `Caller` to both `MultiRequest` pipelines),
   `PrefillDecode/`, `Reshard/`.
 -/
 
@@ -201,6 +203,19 @@ theorem top_level_axiom_gate : True :=
   have _ := @Transfer.Reshard.SubPlanChain.reachable_worker_safe
   have _ := @Transfer.Reshard.SubPlanChain.reachable_sweepWaitsForOpen_safe
   have _ := @Transfer.Reshard.SubPlanChain.reachable_coordChain_safe
+  -- End-to-end poll_stats() composition
+  have _ := @Transfer.EndToEnd.PrefillDecode.endToEnd_decoding_data_correct
+  have _ := @Transfer.EndToEnd.PrefillDecode.endToEnd_decoding_attention_safe
+  have _ := @Transfer.EndToEnd.PrefillDecode.endToEnd_hbm_safe
+  have _ := @Transfer.EndToEnd.PrefillDecode.endToEnd_progress
+  have _ := @Transfer.EndToEnd.Reshard.endToEnd_decoding_data_correct
+  have _ := @Transfer.EndToEnd.Reshard.endToEnd_unarmed_decoding_data_correct
+  have _ := @Transfer.EndToEnd.Reshard.endToEnd_decoding_attention_safe
+  have _ := @Transfer.EndToEnd.Reshard.endToEnd_unarmed_decoding_attention_safe
+  have _ := @Transfer.EndToEnd.Reshard.endToEnd_hbm_safe
+  have _ := @Transfer.EndToEnd.Reshard.endToEnd_unarmed_hbm_safe
+  have _ := @Transfer.EndToEnd.Reshard.endToEnd_progress
+  have _ := @Transfer.EndToEnd.Reshard.endToEnd_unarmed_progress
   True.intro
 
 /--
