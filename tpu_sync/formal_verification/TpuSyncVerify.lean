@@ -29,6 +29,7 @@ import TpuSyncVerify.Transfer.Reshard.Registry
 import TpuSyncVerify.Transfer.Reshard.Registry.Coverage
 import TpuSyncVerify.Transfer.Reshard.Coordinator
 import TpuSyncVerify.Transfer.Reshard.SubPlanChain
+import TpuSyncVerify.Transfer.Reshard.ControlPipeline
 
 /-!
 # TpuSyncVerify
@@ -203,6 +204,15 @@ theorem top_level_axiom_gate : True :=
   have _ := @Transfer.Reshard.SubPlanChain.reachable_worker_safe
   have _ := @Transfer.Reshard.SubPlanChain.reachable_sweepWaitsForOpen_safe
   have _ := @Transfer.Reshard.SubPlanChain.reachable_coordChain_safe
+  have _ := @Transfer.Reshard.ControlPipeline.coordPipe_no_unarmed_push
+  have _ := @Transfer.Reshard.ControlPipeline.coordPipe_all_armed_and_claimed_while_dispatching
+  have _ := @Transfer.Reshard.ControlPipeline.coordPipe_one_window_staged
+  have _ := @Transfer.Reshard.ControlPipeline.coordPipe_data_correct
+  have _ := @Transfer.Reshard.ControlPipeline.coordPipe_attention_safe
+  have _ := @Transfer.Reshard.ControlPipeline.workerPipe_restricted_done_all_windows_good
+  have _ := @Transfer.Reshard.ControlPipeline.workerPipe_waitOpen_done_all_windows_good
+  have _ := @Transfer.Reshard.ControlPipeline.workerPipe_restricted_attention_safe
+  have _ := @Transfer.Reshard.ControlPipeline.workerPipe_waitOpen_attention_safe
   -- End-to-end poll_stats() composition
   have _ := @Transfer.EndToEnd.PrefillDecode.endToEnd_decoding_data_correct
   have _ := @Transfer.EndToEnd.PrefillDecode.endToEnd_decoding_attention_safe
