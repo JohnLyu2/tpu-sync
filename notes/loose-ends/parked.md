@@ -4,13 +4,13 @@ Open items only (5-field `better-than-fish` format, symbol citations instead of 
 
 ## Lean Suite Refactoring, Proof Hygiene, and CI
 
-### Post-CAV Lean suite refactoring and proof hygiene
-**Status:** parked 2026-12-25 (`Read at: ec0de790`; upstream `5f4f1333`, C++ baseline `521871ae`)
-**Context:** Four structural cleanups identified during the CAV 2027 peer-review audit of `tpu_sync/formal_verification/`: (a) rename `Transfer/Reshard/Coverage.lean` (a core protocol model for sub-block byte-interval coverage) to `BlockCoverage.lean` to eliminate the naming collision with branch-coverage `*/Coverage.lean` modules; (b) standardize the per-module split between `Traces.lean` (kernel-checked `by decide` test-trace replays) and `Checks.lean` (`#guard` finite-state checks, guard-mutation tests, and branch-coverage inventories) so proof/model files and build-time executable checks are cleanly separated; (c) generalize `Transfer/Caller/NumaBarrier.lean` from `1–2` NUMA sub-managers to arbitrary `N ≥ 1` counters; (d) add a `validation_axiom_gate` (or widen `top_level_axiom_gate` in `TpuSyncVerify.lean`) to check the `stepT_step` / boolean-checker equivalence lemmas and `by decide` replays alongside the top-level safety/progress theorems.
-**Why parked:** Keep `tpu_sync/formal_verification/` frozen at upstream `5f4f1333` until after the CAV 2027 submission so paper metrics, module names, and commit references stay reproducible.
-**To resume:** Apply (a)–(d) in a clean post-submission PR (starting with the `BlockCoverage.lean` rename and `Traces.lean`/`Checks.lean` split, then `NumaBarrier.lean` generalization and axiom-gate expansion), update `docs/transfer/*.md` and `resolve_anchors.py` references, and verify `lake build` + `resolve_anchors.py --check`.
-**Effort estimate:** ~1–2 days total.
-**References:** `tpu_sync/formal_verification/TpuSyncVerify.lean`, `tpu_sync/formal_verification/TpuSyncVerify/Transfer/Reshard/Coverage.lean`, `tpu_sync/formal_verification/TpuSyncVerify/Transfer/Caller/NumaBarrier.lean`, `tpu_sync/formal_verification/docs/conventions.md`
+### Lean suite refactoring and proof hygiene
+**Status:** parked 2026-12-25; updated 2026-12-28 (`Read at: ec0de790`; upstream `5f4f1333`, C++ baseline `521871ae`; `NumaBarrier` arbitrary-$N$ generalization done in `a5367c5d`)
+**Context:** Three structural cleanups for `tpu_sync/formal_verification/`: (a) rename `Transfer/Reshard/Coverage.lean` (a core protocol model for sub-block byte-interval coverage) to `BlockCoverage.lean` to eliminate the naming collision with branch-coverage `*/Coverage.lean` modules; (b) standardize the per-module split between `Traces.lean` (kernel-checked `by decide` test-trace replays) and `Checks.lean` (`#guard` finite-state checks, guard-mutation tests, and branch-coverage inventories) so proof/model files and build-time executable checks are cleanly separated; (c) add a `validation_axiom_gate` (or widen `top_level_axiom_gate` in `TpuSyncVerify.lean`) to check the `stepT_step` / boolean-checker equivalence lemmas and `by decide` replays alongside the top-level safety/progress theorems.
+**Why parked:** Low-priority structural cleanup; deferred to avoid unnecessary module-rename churn while active composition and upstream PRs are in flight.
+**To resume:** Apply (a)–(c) in a dedicated cleanup PR (starting with the `BlockCoverage.lean` rename and `Traces.lean`/`Checks.lean` split, then axiom-gate expansion), update `docs/transfer/*.md` and `resolve_anchors.py` references, and verify `lake build` + `resolve_anchors.py --check`.
+**Effort estimate:** ~1 day total.
+**References:** `tpu_sync/formal_verification/TpuSyncVerify.lean`, `tpu_sync/formal_verification/TpuSyncVerify/Transfer/Reshard/Coverage.lean`, `tpu_sync/formal_verification/docs/conventions.md`
 
 ### Citation drift check in CI (`.github/workflows/verification.yml`)
 **Status:** parked 2026-10-06 (`resolve_anchors.py --check` done 2026-10-23; `lake build` already runs on upstream PRs; CI citation check remaining)
