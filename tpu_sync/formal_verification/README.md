@@ -62,7 +62,8 @@ TpuSyncVerify/
   Transfer/Caller.lean        engine caller contract above poll_stats() shared by both transfer paths
   Transfer/EndToEnd.lean      synchronized-product poll_stats() glue connecting Caller to both MultiRequest pipelines
   Transfer/PrefillDecode/     prefill-to-decode sessions, pipeline, bounded layer staging, block
-                              ordering, uuid table, peer isolation, transport accounting
+                              ordering, uuid table, peer isolation, transport accounting,
+                              uuid-table multi-request composition
   Transfer/Reshard/           pool-resharding sessions, pipeline, staging arena, registry,
                               coordinator, sub-plan chains, control-to-pipeline composition,
                               bounded-staging multi-request composition
