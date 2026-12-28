@@ -8,7 +8,7 @@ import TpuSyncVerify.Transfer.Reshard.StagingMultiRequest.Traces
 Synchronized product connecting `Reshard/PoolStaging.lean` (bounded
 `PoolStagingStorage` arena and `PoolReshardRegisterRecv` `RegistrationPolicy`)
 to `Reshard/MultiRequest.lean` (`Pipeline` instances across concurrent and
-recycled transfers), without modifying any existing model:
+recycled transfers):
 
 1. **Registration arms the pipeline (`StagingMulti`):**
    * `beginArm` / `acquireArmLease` run `PoolStaging.RegState.step` directly;

@@ -8,8 +8,7 @@ import TpuSyncVerify.Transfer.EndToEnd.Reshard
 
 Thin synchronized-product glue connecting `Transfer.Caller` (the serving engine
 above `poll_stats()`) to both `Transfer.PrefillDecode.Pipeline` and
-`Transfer.Reshard.Pipeline` (the transfer pipelines below `poll_stats()`),
-without modifying either single-layer model.
+`Transfer.Reshard.Pipeline` (the transfer pipelines below `poll_stats()`).
 
 ## Architecture
 

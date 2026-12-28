@@ -7,7 +7,7 @@ import TpuSyncVerify.Transfer.Reshard.ControlPipeline.Traces
 
 Synchronized products connecting `Reshard/SubPlanChain.lean` (subsuming
 single-plan `Reshard/Coordinator.lean` at `K = 1`) to `Reshard/Pipeline.lean`
-and `Reshard/MultiRequest.lean`, without modifying any existing model:
+and `Reshard/MultiRequest.lean`:
 
 1. **`CoordPipe` (`CoordChainState × List Pipeline`):** links the coordinator's
    two-phase Arm-then-Dispatch barrier and busy-staging re-arm loop to `K`
