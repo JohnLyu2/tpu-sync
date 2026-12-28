@@ -64,7 +64,8 @@ TpuSyncVerify/
   Transfer/PrefillDecode/     prefill-to-decode sessions, pipeline, bounded layer staging, block
                               ordering, uuid table, peer isolation, transport accounting
   Transfer/Reshard/           pool-resharding sessions, pipeline, staging arena, registry,
-                              coordinator, sub-plan chains, control-to-pipeline composition
+                              coordinator, sub-plan chains, control-to-pipeline composition,
+                              bounded-staging multi-request composition
 docs/
   conventions.md              how the models are written (one executable step, ghost
                               fields, replay traces, mutants, branch coverage) and how

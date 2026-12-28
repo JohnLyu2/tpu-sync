@@ -30,6 +30,7 @@ import TpuSyncVerify.Transfer.Reshard.Registry.Coverage
 import TpuSyncVerify.Transfer.Reshard.Coordinator
 import TpuSyncVerify.Transfer.Reshard.SubPlanChain
 import TpuSyncVerify.Transfer.Reshard.ControlPipeline
+import TpuSyncVerify.Transfer.Reshard.StagingMultiRequest
 
 /-!
 # TpuSyncVerify
@@ -213,6 +214,13 @@ theorem top_level_axiom_gate : True :=
   have _ := @Transfer.Reshard.ControlPipeline.workerPipe_waitOpen_done_all_windows_good
   have _ := @Transfer.Reshard.ControlPipeline.workerPipe_restricted_attention_safe
   have _ := @Transfer.Reshard.ControlPipeline.workerPipe_waitOpen_attention_safe
+  have _ := @Transfer.Reshard.StagingMultiRequest.regState_reachable_arenaInv
+  have _ := @Transfer.Reshard.StagingMultiRequest.stagingMulti_slot_conservation
+  have _ := @Transfer.Reshard.StagingMultiRequest.stagingMulti_live_transfers_hold_leases
+  have _ := @Transfer.Reshard.StagingMultiRequest.stagingMulti_no_slot_aliasing
+  have _ := @Transfer.Reshard.StagingMultiRequest.stagingMulti_data_correct
+  have _ := @Transfer.Reshard.StagingMultiRequest.stagingMulti_attention_safe
+  have _ := @Transfer.Reshard.StagingMultiRequest.stagingMulti_progress
   -- End-to-end poll_stats() composition
   have _ := @Transfer.EndToEnd.PrefillDecode.endToEnd_decoding_data_correct
   have _ := @Transfer.EndToEnd.PrefillDecode.endToEnd_decoding_attention_safe
