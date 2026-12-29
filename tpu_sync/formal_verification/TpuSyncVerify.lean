@@ -19,6 +19,7 @@ import TpuSyncVerify.Transfer.PrefillDecode.PipelineChecks
 import TpuSyncVerify.Transfer.PrefillDecode.Pipeline.Coverage
 import TpuSyncVerify.Transfer.PrefillDecode.MultiRequestCoverage
 import TpuSyncVerify.Transfer.PrefillDecode.Transport
+import TpuSyncVerify.Transfer.PrefillDecode.TransportPipeline
 import TpuSyncVerify.Transfer.PrefillDecode.UuidMultiRequest
 import TpuSyncVerify.Transfer.Reshard.Receive
 import TpuSyncVerify.Transfer.Reshard.Send
@@ -184,6 +185,16 @@ theorem top_level_axiom_gate : True :=
   have _ := @Transfer.PrefillDecode.UuidMultiRequest.uuidMulti_recv_progress
   have _ := @Transfer.PrefillDecode.UuidMultiRequest.uuidMulti_progress
   have _ := @Transfer.PrefillDecode.Transport.reachable_safe
+  have _ := @Transfer.PrefillDecode.TransportPipeline.step_pipe_stutter
+  have _ := @Transfer.PrefillDecode.TransportPipeline.reachable_pipe
+  have _ := @Transfer.PrefillDecode.TransportPipeline.reachable_safe
+  have _ := @Transfer.PrefillDecode.TransportPipeline.reachable_unregistered_safe
+  have _ := @Transfer.PrefillDecode.TransportPipeline.attention_safe
+  have _ := @Transfer.PrefillDecode.TransportPipeline.attention_safe_unregistered
+  have _ := @Transfer.PrefillDecode.TransportPipeline.reachable_can_settle
+  have _ := @Transfer.PrefillDecode.TransportPipeline.reachable_unregistered_can_settle
+  have _ := @Transfer.PrefillDecode.TransportPipeline.reachable_can_handoff
+  have _ := @Transfer.PrefillDecode.TransportPipeline.reachable_noOpLeak
   have _ := @Transfer.PrefillDecode.PeerIsolation.reachable_safe
   have _ := @Transfer.PrefillDecode.PeerIsolation.tcp_healthy_blocked_when_pool_full
   have _ := @Transfer.PrefillDecode.PeerIsolation.grpc_healthy_can_complete
